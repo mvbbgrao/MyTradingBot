@@ -665,6 +665,7 @@ class TradeMonitor:
 
             first_resistance_check = False
             second_resistance_check = False
+            is_exit_signal = False
             ib_high_resistance_check = False
             if ib_high and ib_low:
                 first_resistance = ib_high + (ib_high - ib_low)
@@ -678,7 +679,13 @@ class TradeMonitor:
                 second_resistance_check = (self._range_check(current_bar.close, second_resistance, current_bar.high, 0, 10)
                             or self._range_check(prev_bar.close, second_resistance, prev_bar.high, 0, 10))
 
-            is_exit_signal = has_current_bar_z_signal and (first_resistance_check or second_resistance_check)# or ib_high_resistance_check)
+                if position.entry_price > ib_high + (ib_high - ib_low)/2 and position.entry_price < first_resistance:
+                    is_exit_signal = has_current_bar_z_signal and (second_resistance_check)
+                else:
+                    is_exit_signal = has_current_bar_z_signal and (first_resistance_check or second_resistance_check)
+
+
+            # is_exit_signal = has_current_bar_z_signal and (first_resistance_check or second_resistance_check)# or ib_high_resistance_check)
             if is_exit_signal == False:
                 is_exit_signal = has_prev_bar_z_signal and current_bar_red and (first_resistance_check or second_resistance_check)
 

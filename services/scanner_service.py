@@ -14,6 +14,7 @@ from data.models import TradePosition
 from data.scan_report_repository import ScanReportRepository
 from services.candle_models import ZigZagSignalType, Candle
 from services.candlestick_bars_service import CandleStickBarService
+from services.market_correlation_analyzer import MarketCorrelationAnalyzer, RelativeStrengthSignal
 from services.order_execution_service import OrderExecutionService
 from data.position_respository import TradePositionRepository
 from data.models import TradeDirection, TradePosition
@@ -106,7 +107,7 @@ class ScannerService:
         # return extension_percent > threshold_percent
         return True
 
-    async def check_entry_conditions(self, ticker: str, candles_15min, candles_5min, report_bag: dict = None) -> bool:
+    async def check_entry_conditions(self, ticker: str, candles_15min, candles_5min, spy_candles_15min, report_bag: dict = None) -> bool:
         """Check if entry conditions are met for a ticker"""
         if report_bag is None:
             report_bag = {
@@ -123,6 +124,7 @@ class ScannerService:
             current_candle.vwap_lower = current_candle.vwap
         prev_bar = candles_15min[-2]
         num_day_bars = 0
+        spy_current_candle = spy_candles_15min[-1]
 
         # Add comprehensive current candle data to report bag
         report_bag.update({
@@ -181,6 +183,23 @@ class ScannerService:
             }
         })
 
+        simulator = MarketCorrelationAnalyzer(
+            component_weights={
+                'vwap': 0.20,
+                'supertrend': 0.25,
+                'momentum': 0.20,
+                'volume': 0.20,
+                'candlestick': 0.15
+            }
+        )
+        entry_signal_on_correleation, high_confidence_entry, corr_signal = await simulator.check_entry_conditions(
+            ticker=ticker,
+            candles_15min=candles_15min,  # List of Candle objects
+            spy_candles_15min=spy_candles_15min,  # List of Candle objects
+            report_bag=report_bag
+        )
+
+
 
         zsignal_found = False
         higher_high_check = False
@@ -231,11 +250,18 @@ class ScannerService:
         prev_prev_bar = candles_15min[-3] if len(candles_15min) >= 3 else None
         all_conditions_met = True
         conditions_bag = []
-        if super_trend != True:
+        if spy_current_candle.close < spy_current_candle.vwap_lower and self.range_check(spy_current_candle.close, spy_current_candle.vwap_lower, spy_current_candle.high, 0, 1):
+            conditions_bag.append(f"{ticker}: SPY bearish conditions not met")
+            all_conditions_met = False
+
+        if super_trend != 1:
             conditions_bag.append(f"FAIL: SuperTrend not bullish")
             all_conditions_met = False
         if adx_signal != True:
             conditions_bag.append(f"FAIL:: ADX signal not bullish")
+            all_conditions_met = False
+        if entry_signal_on_correleation != True:
+            conditions_bag.append(f"FAIL:: Market correlation analyzer conditions not met")
             all_conditions_met = False
 
         # # Find 5-min candles in the next 14 minutes
@@ -432,8 +458,9 @@ class ScannerService:
         if cumulative_volume < num_day_bars * 75000 and current_time < morning_cutoff_time:
             conditions_bag.append(f"FAIL: Cumulative volume too low ({cumulative_volume} vs {num_day_bars * 75000})")
             all_conditions_met = False
-
-
+        if daily_stats and current_candle.close < daily_stats.session_high and current_time < morning_cutoff_time:
+            conditions_bag.append(f"FAIL: Close below session high in the morning cut off period")
+            all_conditions_met = False
 
         if cumulative_volume < num_day_bars * 25000:
             conditions_bag.append(f"FAIL: Cumulative volume too low ({cumulative_volume} vs {num_day_bars * 25000})")
@@ -481,20 +508,12 @@ class ScannerService:
 
         outside_of_zone = False
 
-        strong_signal = trade_score.signal_strength == SignalStrength.STRONG and trade_score.entry_quality == EntryQuality.EXCELLENT
-        if current_candle.high + (current_candle.atr * 0.05) >= current_candle.ema20 + 2.23 * current_candle.atr :# and strong_signal == False:
+        strong_signal = corr_signal in [RelativeStrengthSignal.BEST, RelativeStrengthSignal.BETTER] and high_confidence_entry == True and trade_score.entry_quality in [EntryQuality.GOOD, EntryQuality.EXCELLENT]
+        if current_candle.high + (current_candle.atr * 0.05) >= current_candle.ema20 + 2.23 * current_candle.atr and strong_signal == False:
             # conditions_bag.append(f"FAIL:: Outside of Entry Zone")
             outside_of_zone = True
             # all_conditions_met = False
-        # Add conditions summary to report bag
-        report_bag.update({
-            "a_conditions_failed": conditions_bag,
-            "all_conditions_met": all_conditions_met,
-            "a_outside_of_zone" : outside_of_zone,
-            "a_trend_slope": round(trend_slope0, 4) if trend_slope0 else None,
-            "of_analysis_result": of_analysis_result.to_dict() if of_analysis_result else None,
-            "recom": trade_score.to_dict() if trade_score else None
-        })
+
 
         ib1 = ib_high + (ib_high - ib_low)
         proximity_threshold = round(0.2 * current_candle.atr, 2)
@@ -502,12 +521,35 @@ class ScannerService:
         if current_candle.close < ib1 and is_near_ib1:
             conditions_bag.append(f"FAIL: Price action below IB1")
             all_conditions_met = False
-        projected_day_high = low_of_the_day + 1.4 * daily_stats.atr
 
-        if daily_stats and current_candle.close > low_of_the_day + 0.4 * (projected_day_high - low_of_the_day):
+        projected_day_high = low_of_the_day + 1.4 * daily_stats.atr
+        excellent_signal = corr_signal in [RelativeStrengthSignal.BEST, RelativeStrengthSignal.BETTER] and trade_score.entry_quality == EntryQuality.EXCELLENT and (trade_score.signal_strength == SignalStrength.STRONG or high_confidence_entry == True)
+        if excellent_signal and current_time < morning_cutoff_time:
+            excellent_signal = False
+        if daily_stats and current_candle.close > low_of_the_day + 0.4 * (projected_day_high - low_of_the_day)  and excellent_signal == False:
             conditions_bag.append(f"FAIL: Close above 40% of projected day range")
             all_conditions_met = False
 
+        # atr_ma = 0
+        # atr_ma_period = 25
+        # atr_values = [candle.atr for candle in candles_15min if candle.atr is not None]
+        # if len(atr_values) >= atr_ma_period:
+        #     atr_ma = np.mean(atr_values[-atr_ma_period:])
+        # else:
+        #     atr_ma = np.mean(atr_values) if atr_values else 0
+
+        # if current_candle.atr < atr_ma:
+        #     conditions_bag.append(f"FAIL: ATR below {atr_ma_period}-bar average")
+        #     all_conditions_met = False
+            # Add conditions summary to report bag
+        report_bag.update({
+            "a_conditions_failed": conditions_bag,
+            "all_conditions_met": all_conditions_met,
+            "a_outside_of_zone": outside_of_zone,
+            "a_trend_slope": round(trend_slope0, 4) if trend_slope0 else None,
+            "of_analysis_result": of_analysis_result.to_dict() if of_analysis_result else None,
+            "recom": trade_score.to_dict() if trade_score else None
+        })
         if all_conditions_met == False:
             if zsignal_found:
                 self.logger.info(f"{ticker}: One or more conditions not met")
@@ -520,6 +562,7 @@ class ScannerService:
 
         # VWAP range check (20% threshold)
         vwap_check = self.range_check(current_candle.open, current_candle.vwap, current_candle.close, above_mid_threshold= 20, below_mid_threshold=20)
+        vwap_upper_check = self.range_check(current_candle.open, current_candle.vwap_upper, current_candle.close, above_mid_threshold=20, below_mid_threshold=5)
 
         # VWAP liberal check (0% threshold)
         vwap_check_liberal = self.range_check(current_candle.low, current_candle.vwap, current_candle.close, above_mid_threshold= 25, below_mid_threshold=0) and current_candle.is_strong_bull_bar
@@ -556,11 +599,12 @@ class ScannerService:
         # stop_loss_check = calculated_stop <= current_candle.low
 
         # Position sizing calculation
+        threshold = 0.01
         pos_size = self.calculate_position_sizing(current_candle, current_candle.close, current_candle.low - 1 *TICK_SIZE, self.trade_config.risk_amount)
         pos_size_check = pos_size >= self.trade_config.min_position_size
-        yhod_rejection = daily_stats and daily_stats.high >= current_candle.close - 0.01 and daily_stats.high <= current_candle.high
-        ypoc_rejection = daily_stats and daily_stats.poc >= current_candle.close - 0.01 and daily_stats.poc <= current_candle.high
-        yvah_rejection = daily_stats and daily_stats.session_high >= current_candle.close - 0.01 and daily_stats.session_high <= current_candle.high
+        yhod_rejection = daily_stats and daily_stats.high >= current_candle.close - threshold and daily_stats.high <= current_candle.high + threshold
+        ypoc_rejection = daily_stats and daily_stats.poc >= current_candle.close - threshold and daily_stats.poc <= current_candle.high + threshold
+        yvah_rejection = daily_stats and daily_stats.session_high >= current_candle.close - threshold and daily_stats.session_high <= current_candle.high + threshold
 
         yhod_check = daily_stats and self. range_check(current_candle.open, daily_stats.high, current_candle.close, above_mid_threshold= 20, below_mid_threshold=20)
 
@@ -594,6 +638,7 @@ class ScannerService:
             liberal_range = liberal_range + current_candle.atr
         strong_open_signal = current_candle.is_strong_bull_bar and open_check and current_candle.close < liberal_range
         strong_vwap_signal = current_candle.is_strong_bull_bar and vwap_check and current_candle.close < liberal_range
+        strong_vwap_upper_signal = current_candle.is_strong_bull_bar and vwap_upper_check and current_candle.close < liberal_range
         strong_ib_signal = current_candle.is_strong_bull_bar and ib_high_check and current_candle.close < liberal_range
         strong_ib_1_signal = current_candle.is_strong_bull_bar and ib1_check and current_candle.close < liberal_range
         strong_yhod_signal = current_candle.is_strong_bull_bar and yhod_check and current_candle.close < liberal_range
@@ -605,11 +650,11 @@ class ScannerService:
                                                       and current_candle.close < liberal_range)
         signal_found = ((current_candle.is_strong_bull_bar and is_on_support and current_candle.close < liberal_range)
                         or strong_vwap_liberal_prev_inside_bar_signal or strong_vwap_signal or strong_ib_signal or strong_ib_1_signal
-                        or strong_yhod_signal or strong_ema39_signal or super_trend_breakout or strong_open_signal)
+                        or strong_yhod_signal or strong_ema39_signal or super_trend_breakout or strong_open_signal or strong_vwap_upper_signal)
         z_signal_found = (
                     current_candle.zSignal is not None and current_candle.zSignal.signal_type == ZigZagSignalType.BOTTOM
                     and current_candle.close < liberal_range
-                    and current_candle.is_z_bull_bar)
+                    and (current_candle.is_z_bull_bar or high_confidence_entry))
 
         # Add final signal analysis to report bag
         report_bag.update({
@@ -667,9 +712,6 @@ class ScannerService:
                 f"{ticker}: Range checks summary - VWAP: {vwap_check}, VWAP Liberal: {vwap_check_liberal}, Prev VWAP: {previous_vwap_check}, "
                 f"EMA20: {ema20_check}, EMA39: {ema39_check}, EMA39 Liberal: {ema39_check_liberal}, Day Open: {open_check}, IB High: {ib_high_check}, "
                 f"VWAP/EMA8 Cross: {vwap_ema8_cross},   Pos Size Check: {pos_size_check}")
-
-
-
 
             # if current_time < cutoff_time:
             #     return False
@@ -857,15 +899,9 @@ class ScannerService:
             return 0
 
         position_size = int(account_risk / risk_per_share)
-        position_size_rounded = round(position_size / 100) * 100
-        final_size = max(self.trade_config.min_position_size, position_size_rounded) if position_size > 0 else 0
 
-        if final_size > self.trade_config.max_position_size:
-            final_size = self.trade_config.max_position_size
-            self.logger.debug(f"Position size capped at MAX_POSITION_SIZE: {self.trade_config.max_position_size}")
-
-        self.logger.debug(f"Calculated position size: {position_size}, final size: {final_size}")
-        return final_size
+        self.logger.debug(f"Calculated position size: {position_size}")
+        return position_size
 
     def calculate_stop_loss(self, entry_candle: Candle) :
         """
@@ -877,11 +913,12 @@ class ScannerService:
         Returns:
             Stop loss price
         """
-        stop_loss = entry_candle.low - 1*TICK_SIZE
+        candle_low_stop = entry_candle.low - 1*TICK_SIZE
+        atr_stop_loss = candle_low_stop
         if entry_candle.atr and entry_candle.atr > 0.0:
-            stop_loss = entry_candle.close - entry_candle.atr * 1.15
-
-        initial_stop_loss = min(entry_candle.low - 1*TICK_SIZE, stop_loss)
+            atr_stop_loss = entry_candle.close - entry_candle.atr * 1.15
+        stop_loss = max(candle_low_stop, atr_stop_loss)
+        initial_stop_loss = min(candle_low_stop, atr_stop_loss)
         self.logger.debug(f"Stop loss calculated: {stop_loss} (candle low: {entry_candle.low}, tick size: {TICK_SIZE})")
         return initial_stop_loss, stop_loss
 
@@ -927,7 +964,7 @@ class ScannerService:
 
         return break_even_price
 
-    async def scan_ticker(self, ticker: str):
+    async def scan_ticker(self, ticker: str, spy_candles_15min):
         """Scan individual ticker for entry conditions"""
         # self.logger.debug(f"Starting scan for {ticker}")
         try:
@@ -953,7 +990,7 @@ class ScannerService:
                 record_scan = True
 
             # Check entry conditions
-            if await self.check_entry_conditions(ticker, candles, candles_5min, report_bag):
+            if await self.check_entry_conditions(ticker, candles, candles_5min, spy_candles_15min, report_bag):
                 self.logger.info(f"Entry conditions met for {ticker}")
 
                 if existing_position:
@@ -969,11 +1006,18 @@ class ScannerService:
                     self.logger.info(f"Calculated position size {quantity} is less than minimum {self.trade_config.min_position_size}, skipping trade for {ticker}")
                     return
 
+                position_size_rounded = round(quantity / 100) * 100
+                final_size = max(self.trade_config.min_position_size, position_size_rounded) if quantity > 0 else 0
+
+                if final_size > self.trade_config.max_position_size:
+                    final_size = self.trade_config.max_position_size
+
+
                 # Execute buy order
                 self.logger.info(f"Executing buy order for {ticker}")
                 order_result = await self.order_execution_service.buy(
                     symbol=ticker,
-                    quantity=quantity,
+                    quantity=final_size,
                     close_price=candle.close,
                     stop_price=initial_stop_loss,
                     take_profit=take_profit
@@ -1071,9 +1115,9 @@ class ScannerService:
             return
 
         self.logger.info(f"Starting scan for {len(tickers)} tickers")
-
+        spy_candles_15min = await self.candlestick_service.get_15min_bars("SPY")
         # Create tasks for concurrent scanning
-        tasks = [self.scan_ticker(ticker) for ticker in tickers]
+        tasks = [self.scan_ticker(ticker, spy_candles_15min) for ticker in tickers]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         # Log any exceptions that occurred during scanning
@@ -1144,25 +1188,25 @@ async def main():
     )
     # await scanner.scan_all_tickers()
     sample_candle = Candle(
-        open=21.82,
-        high=21.98,
-        low=21.80,
-        close=21.95,
-        volume=10000,
-        vwap=102.0,
-        vwap_slope=0.05,
-        ema8=103.0,
-        ema20=102.5,
-        ema39=101.5,
-        atr=1.2,
+        open=68.38,
+        high=42.54,
+        low= 40.87,
+        close=42.53,
+        volume=100000,
+        vwap=59.16,
+        vwap_slope=0.2253,
+        ema8=59.52,
+        ema20=57.57,
+        ema39=56.11,
+        atr=0.6412,
         supertrend=True,
-        tsl=100.5,
+        tsl=58.24,
         timestamp =datetime.now()
     )
     scanner.trade_config = TradeConfig(
-        risk_amount=200,
-        max_risk_amount=250,
-        min_position_size=280,
+        risk_amount=150,
+        max_risk_amount=200,
+        min_position_size=200,
         max_position_size=1200,
         risk_reward_ratio=2.0,
         signal_strength=SignalStrength.MODERATE,
@@ -1172,15 +1216,17 @@ async def main():
     )
     # Assume scanner is an instance of ScannerService and trade_config is loaded
     entry_price = sample_candle.close
-    stop_price = sample_candle.low - 0.01  # Example stop price
-    account_risk = 300.0  # Example risk amount
+    # stop_price = sample_candle.low - 0.01  # Example stop price
+    account_risk = 150  # Example risk amount
+    initial_stop_loss, stop_loss = scanner.calculate_stop_loss(sample_candle)
 
     position_size = scanner.calculate_position_sizing(
         entry_candle=sample_candle,
         entry_price=entry_price,
-        stop_price=stop_price,
+        stop_price=sample_candle.low - 1 * TICK_SIZE,
         account_risk=account_risk
     )
+    tp = scanner.calculate_take_profit(sample_candle, entry_price, sample_candle.low - 1 * TICK_SIZE)
 
     print(f"Calculated position size: {position_size}")
 

@@ -19,13 +19,13 @@ TRADERPOST_URL = "https://webhooks.traderspost.io/trading/webhook/c2340c0c-e7eb-
 # Trading Configuration
 RISK_REWARD_RATIO = 2  # 1:1 default, configurable
 EXECUTION_TOLERANCE = 0.02  # Up to 15 cents slippage
-BREAK_EVEN_FACTOR = 1.1  # Move stop to break-even after 130% of target reached
+BREAK_EVEN_FACTOR = 1.1  # Move stop to break-even after 110% of target reached
 TICK_SIZE = 0.01  # Minimum price increment
 EXIT_ALL_TIME = "12:55"  # PST Time to exit all positions
 # ZigZag Indicator Configuration
 ZIGZAG_PERCENTAGE = 5.0  # 5% minimum price movement
 ZIGZAG_LOOKBACK = 20     # Number of periods to look back
-LAST_TRADING_DAY = "2025-10-02"
+LAST_TRADING_DAY = "2025-10-08"
 
 # Position Management
 MAX_POSITION_SIZE = 1200  # Maximum shares per position
