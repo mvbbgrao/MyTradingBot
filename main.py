@@ -412,7 +412,7 @@ class TradingConsoleApplication:
 
         # Market hours: 6:45 AM - 12:05 PM PST
         base_time = now.replace(hour=6, minute=45, second=0, microsecond=0)
-        end_time = now.replace(hour=12, minute=5, second=10, microsecond=0)
+        end_time = now.replace(hour=12, minute=20, second=10, microsecond=0)
 
         # If we're past today's market hours, move to next trading day
         if now > end_time:

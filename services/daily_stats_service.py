@@ -16,6 +16,7 @@ class DailyStats:
     session_low: Optional[float]
     poc: Optional[float]
     atr: Optional[float]
+    rsi: Optional[float]
 
 class DailyStatsService:
     def __init__(self, db_path: str) :
@@ -26,7 +27,7 @@ class DailyStatsService:
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT symbol, timestamp, open, high, low, close, volume, vwap, session_high, session_low, poc, atr
+            SELECT symbol, timestamp, open, high, low, close, volume, vwap, session_high, session_low, poc, atr, rsi_10
             FROM daily_bars
             WHERE timestamp = ?
         ''', (date,))
@@ -46,7 +47,8 @@ class DailyStatsService:
                 session_high=row[8],
                 session_low=row[9],
                 poc=row[10],
-                atr=row[11]
+                atr=row[11],
+                rsi=row[12]
             )
         self._cache[date] = stats
 

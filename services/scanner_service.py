@@ -125,7 +125,9 @@ class ScannerService:
         prev_bar = candles_15min[-2]
         num_day_bars = 0
         spy_current_candle = spy_candles_15min[-1]
-
+        if spy_current_candle.vwap_upper is None:
+            spy_current_candle.vwap_upper =  spy_current_candle.vwap
+            spy_current_candle.vwap_lower = spy_current_candle.vwap
         # Add comprehensive current candle data to report bag
         report_bag.update({
             "entry_candle": {
@@ -250,9 +252,7 @@ class ScannerService:
         prev_prev_bar = candles_15min[-3] if len(candles_15min) >= 3 else None
         all_conditions_met = True
         conditions_bag = []
-        if spy_current_candle.close < spy_current_candle.vwap_lower and self.range_check(spy_current_candle.close, spy_current_candle.vwap_lower, spy_current_candle.high, 0, 1):
-            conditions_bag.append(f"{ticker}: SPY bearish conditions not met")
-            all_conditions_met = False
+
 
         if super_trend != 1:
             conditions_bag.append(f"FAIL: SuperTrend not bullish")
@@ -338,7 +338,7 @@ class ScannerService:
             if current_candle.body_size < 2.25* prev_bar.body_size:
                 conditions_bag.append(f"FAIL: Current bar body size insufficient compared to previous red bar")
                 all_conditions_met = False
-            elif daily_stats and current_candle.close < daily_stats.session_high:
+            elif daily_stats and current_candle.close < daily_stats.session_high and current_candle.volume < 1.1 *prev_bar.volume:
                 conditions_bag.append(f"FAIL: Current close below session high after red bar")
                 all_conditions_met = False
 
@@ -509,7 +509,8 @@ class ScannerService:
         outside_of_zone = False
 
         strong_signal = corr_signal in [RelativeStrengthSignal.BEST, RelativeStrengthSignal.BETTER] and high_confidence_entry == True and trade_score.entry_quality in [EntryQuality.GOOD, EntryQuality.EXCELLENT]
-        if current_candle.high + (current_candle.atr * 0.05) >= current_candle.ema20 + 2.23 * current_candle.atr and strong_signal == False:
+        long_candle_outside_atr = current_candle.high + (current_candle.atr * 0.05) >= current_candle.ema20 + 2.23 * current_candle.atr
+        if long_candle_outside_atr and strong_signal == False:
             # conditions_bag.append(f"FAIL:: Outside of Entry Zone")
             outside_of_zone = True
             # all_conditions_met = False
@@ -542,14 +543,33 @@ class ScannerService:
         #     conditions_bag.append(f"FAIL: ATR below {atr_ma_period}-bar average")
         #     all_conditions_met = False
             # Add conditions summary to report bag
+        relative_strength = False
+        if spy_current_candle.close < spy_current_candle.vwap_lower and self.range_check(spy_current_candle.close, spy_current_candle.vwap_lower, spy_current_candle.high, 0, 1):
+            if all_conditions_met:
+                relative_strength = True
+            # conditions_bag.append(f"{ticker}: SPY bullish conditions not met")
+            # all_conditions_met = False
+        if spy_current_candle.close < spy_current_candle.vwap and strong_signal == False and current_time > morning_cutoff_time :
+            conditions_bag.append(f"FAIL: SPY conditions not met for low confidence entry")
+            all_conditions_met = False
+        if spy_current_candle.close < spy_current_candle.vwap and daily_stats.rsi > 70 and current_time > morning_cutoff_time:
+            conditions_bag.append(f"FAIL: SPY conditions not met for overbought condition")
+            all_conditions_met = False
+
+        if spy_current_candle.close < spy_current_candle.vwap and long_candle_outside_atr:
+            conditions_bag.append(f"FAIL: SPY conditions not met for long candle outside ATR")
+            all_conditions_met = False
+
         report_bag.update({
             "a_conditions_failed": conditions_bag,
             "all_conditions_met": all_conditions_met,
             "a_outside_of_zone": outside_of_zone,
+            "a_relative_strength": relative_strength,
             "a_trend_slope": round(trend_slope0, 4) if trend_slope0 else None,
             "of_analysis_result": of_analysis_result.to_dict() if of_analysis_result else None,
             "recom": trade_score.to_dict() if trade_score else None
         })
+
         if all_conditions_met == False:
             if zsignal_found:
                 self.logger.info(f"{ticker}: One or more conditions not met")
@@ -605,7 +625,7 @@ class ScannerService:
         yhod_rejection = daily_stats and daily_stats.high >= current_candle.close - threshold and daily_stats.high <= current_candle.high + threshold
         ypoc_rejection = daily_stats and daily_stats.poc >= current_candle.close - threshold and daily_stats.poc <= current_candle.high + threshold
         yvah_rejection = daily_stats and daily_stats.session_high >= current_candle.close - threshold and daily_stats.session_high <= current_candle.high + threshold
-
+        vwap_upper_rejection = current_candle.vwap_upper >= current_candle.close - threshold and current_candle.vwap_upper <= current_candle.high + threshold
         yhod_check = daily_stats and self. range_check(current_candle.open, daily_stats.high, current_candle.close, above_mid_threshold= 20, below_mid_threshold=20)
 
         # Add range check results to report bag
@@ -686,6 +706,7 @@ class ScannerService:
                               and not yhod_rejection
                               and not ypoc_rejection
                               and not yvah_rejection
+                              and not vwap_upper_rejection
                               and first_bar_z_top == False and outside_of_zone == False
                               and ((ib_close >= day_open) or ( ib_close < day_open and is_first_bar_weak_bear )))
 

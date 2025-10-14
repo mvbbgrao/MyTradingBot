@@ -14,7 +14,8 @@ DATABASE_PATH = "e:/database/market_data.db"
 CANDLES_15MIN_TABLE = "candles_15min"
 CANDLES_5MIN_TABLE = "candles_5min"
 DB_CONNECTION_STR = "postgresql://postgres:admin@localhost:5432/market"
-TRADERPOST_URL = "https://webhooks.traderspost.io/trading/webhook/c2340c0c-e7eb-4c63-9899-c7844d988cff/6724cb3888ee3eee1558986833dc8098"
+TRADERPOST_URL = "https://webhooks.traderspost.io/trading/webhook/c2340c0c-e7eb-4c63-9899-c7844d988cff/41dcd1376249e36ba8905a5a0e711efd"
+    #"https://webhooks.traderspost.io/trading/webhook/c2340c0c-e7eb-4c63-9899-c7844d988cff/6724cb3888ee3eee1558986833dc8098"
 
 # Trading Configuration
 RISK_REWARD_RATIO = 2  # 1:1 default, configurable
@@ -25,7 +26,7 @@ EXIT_ALL_TIME = "12:55"  # PST Time to exit all positions
 # ZigZag Indicator Configuration
 ZIGZAG_PERCENTAGE = 5.0  # 5% minimum price movement
 ZIGZAG_LOOKBACK = 20     # Number of periods to look back
-LAST_TRADING_DAY = "2025-10-08"
+LAST_TRADING_DAY = "2025-10-10"
 
 # Position Management
 MAX_POSITION_SIZE = 1200  # Maximum shares per position
