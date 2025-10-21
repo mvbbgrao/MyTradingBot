@@ -289,7 +289,7 @@ class Candle:
         return (body_ratio >= body_threshold) and (close_position >= close_threshold) and volume_ok
     @property
     def is_bear_bar(self) -> bool:
-        return self.close < self.open and self.body_size > self.range_size * 0.5
+        return self.close < self.open and (self.body_size > self.range_size * 0.5 or (self.body_size > self.range_size * 0.35 and self.is_upper_wick_long ) )
 
 
     @property

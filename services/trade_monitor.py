@@ -536,11 +536,31 @@ class TradeMonitor:
             # entry_candle_low = position.report_bag.get("entry_candle", {}).get("low")
 
             f = abs(position.entry_price - position.initial_stop_loss)
-            break_even = BREAK_EVEN_FACTOR * f
-            break_even_price = position.entry_price + break_even if position.direction == TradeDirection.LONG else position.entry_price - break_even
-            # delta = current_price -  break_even_price
+            break_even_1 = BREAK_EVEN_FACTOR * f
+            break_even_price_1 = position.entry_price + break_even_1 if position.direction == TradeDirection.LONG else position.entry_price - break_even_1
+            break_even_2 = (BREAK_EVEN_FACTOR + 0.4) * f
+            break_even_price_2 = position.entry_price + break_even_2 if position.direction == TradeDirection.LONG else position.entry_price - break_even_2
+            break_even_3 = (BREAK_EVEN_FACTOR + 0.8) * f
+            break_even_price_3 = position.entry_price + break_even_3 if position.direction == TradeDirection.LONG else position.entry_price - break_even_3
+            # delta = current_price -  break_even_price_1
 
-            if position.direction == TradeDirection.LONG and current_price > break_even_price:
+            if position.direction == TradeDirection.LONG and current_price > break_even_price_3:
+                new_trailing_stop = position.entry_price - round(0.9*f,2)  # Move stop to half the initial risk
+                if position.stop_loss is None or new_trailing_stop > position.stop_loss:
+                    position.stop_loss = new_trailing_stop
+                    self.logger.info(f"Updated trailing stop for {position.symbol} to ${position.stop_loss:.2f}")
+                    # Update in database
+                    await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss)
+                    self.metrics.database_queries += 1
+            elif position.direction == TradeDirection.LONG and current_price > break_even_price_2:
+                new_trailing_stop = position.entry_price - round(f*0.7,2)  # Move stop to half the initial risk
+                if position.stop_loss is None or new_trailing_stop > position.stop_loss:
+                    position.stop_loss = new_trailing_stop
+                    self.logger.info(f"Updated trailing stop for {position.symbol} to ${position.stop_loss:.2f}")
+                    # Update in database
+                    await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss)
+                    self.metrics.database_queries += 1
+            elif position.direction == TradeDirection.LONG and current_price > break_even_price_1:
                 new_trailing_stop = position.entry_price - round(f/2,2)  # Move stop to half the initial risk
                 if position.stop_loss is None or new_trailing_stop > position.stop_loss:
                     position.stop_loss = new_trailing_stop
