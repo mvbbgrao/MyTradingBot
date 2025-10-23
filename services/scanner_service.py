@@ -204,7 +204,6 @@ class ScannerService:
         )
 
 
-
         zsignal_found = False
         higher_high_check = False
         super_trend = False

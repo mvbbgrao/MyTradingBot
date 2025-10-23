@@ -1087,7 +1087,7 @@ class MarketCorrelationAnalyzer:
         else:
             return "significantly underperforming"
 
-    def check_entry_conditions(self, ticker: str, candles_15min: List,
+    async def check_entry_conditions(self, ticker: str, candles_15min: List,
                                spy_candles_15min: List, report_bag: dict = None):
         """
         Enhanced entry condition checking with zone analysis
