@@ -1060,8 +1060,35 @@ class MarketCorrelationAnalyzer:
 
         return composite, confidence, signal
 
-    async def check_entry_conditions(self, ticker: str, candles_15min: List,
-                                     spy_candles_15min: List, report_bag: dict = None):
+    def _interpret_vwap_strength(self, relative_strength: float) -> str:
+        """
+        Provide interpretation of relative strength value.
+
+        Parameters:
+        -----------
+        relative_strength : float
+            The relative strength value
+
+        Returns:
+        --------
+        str
+            Interpretation of the strength
+        """
+        if relative_strength > 0.5:
+            return "significantly outperforming"
+        elif relative_strength > 0.2:
+            return "moderately outperforming"
+        elif relative_strength > 0:
+            return "slightly outperforming"
+        elif relative_strength > -0.2:
+            return "slightly underperforming"
+        elif relative_strength > -0.5:
+            return "moderately underperforming"
+        else:
+            return "significantly underperforming"
+
+    def check_entry_conditions(self, ticker: str, candles_15min: List,
+                               spy_candles_15min: List, report_bag: dict = None):
         """
         Enhanced entry condition checking with zone analysis
         Returns tuple: (entry_signal, high_confidence, signal_type)
@@ -1085,6 +1112,9 @@ class MarketCorrelationAnalyzer:
 
         # Analyze other components
         vwap_analysis = self.analyze_vwap_component(current_asset, current_spy)
+        vwap_relative_strength = vwap_analysis.relative_distance
+        report_bag['a_vwap_rs'] = vwap_analysis.relative_distance
+        report_bag['a_vwap_rs_interpret'] = self._interpret_vwap_strength(vwap_analysis.relative_distance)
         supertrend_analysis = self.analyze_supertrend_component(current_asset, current_spy)
         momentum_analysis = self.analyze_momentum_component(candles_15min, spy_candles_15min)
         volume_analysis = self.analyze_volume_component(
@@ -1181,25 +1211,25 @@ class MarketCorrelationAnalyzer:
         if candlestick_analysis.zone_confluence and signal in [RelativeStrengthSignal.BEST,
                                                                RelativeStrengthSignal.BETTER]:
             logger.debug(f"{ticker}: ZONE CONFLUENCE ENTRY - {signal.name} at {zone_analysis.zone_divergence} zone")
-            return True, True, signal
+            return True, True, signal, vwap_relative_strength
 
         # Priority 2: Strong signals with good confidence
         if signal in [RelativeStrengthSignal.BEST, RelativeStrengthSignal.BETTER]:
             if confidence >= 0.6:
                 logger.debug(f"{ticker}: ENTRY SIGNAL - {signal.name} (Score: {composite:.3f}, Conf: {confidence:.1%})")
-                return True, high_confidence_entry, signal
+                return True, high_confidence_entry, signal, vwap_relative_strength
 
         # Priority 3: Good signal with very high confidence
         elif signal == RelativeStrengthSignal.GOOD and confidence >= 0.75:
             logger.debug(
                 f"{ticker}: ENTRY SIGNAL - High confidence {signal.name} (Score: {composite:.3f}, Conf: {confidence:.1%})")
-            return True, high_confidence_entry, signal
+            return True, high_confidence_entry, signal, vwap_relative_strength
 
         # Priority 4: Demand zone with bullish divergence
         if zone_analysis.asset_in_demand_zone and zone_analysis.zone_divergence == "bullish":
             if composite >= 0.25 and candlestick_analysis.pattern_divergence > 1:
                 logger.debug(f"{ticker}: ENTRY SIGNAL - Demand zone with bullish divergence")
-                return True, high_confidence_entry, signal
+                return True, high_confidence_entry, signal, vwap_relative_strength
 
         # Priority 5: Key pattern with zone support
         if candlestick_analysis.at_key_level and candlestick_analysis.with_volume:
@@ -1210,7 +1240,7 @@ class MarketCorrelationAnalyzer:
                 return True, high_confidence_entry, signal
 
         logger.debug(f"{ticker}: No entry - {signal.name} (Score: {composite:.3f}, Conf: {confidence:.1%})")
-        return False, high_confidence_entry, signal
+        return False, high_confidence_entry, signal, vwap_relative_strength
 
     def generate_interpretation(self, signal: RelativeStrengthSignal, composite: float,
                                 confidence: float, candle_analysis: CandlestickAnalysis,
