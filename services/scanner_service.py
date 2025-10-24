@@ -261,7 +261,7 @@ class ScannerService:
         if adx_signal != True:
             conditions_bag.append(f"FAIL:: ADX signal not bullish")
             all_conditions_met = False
-        if entry_signal_on_correleation != True:
+        if vwap_relative_strength < 0:
             conditions_bag.append(f"FAIL:: Market correlation analyzer conditions not met")
             all_conditions_met = False
 
@@ -535,7 +535,7 @@ class ScannerService:
             conditions_bag.append(f"FAIL: Price action below IB1")
             all_conditions_met = False
 
-        projected_day_high = low_of_the_day + 1.45 * daily_stats.atr
+        projected_day_high =  max(low_of_the_day + 1.45 * daily_stats.atr, low_of_the_day + 2 * (ib_high - ib_low) + current_candle.atr)
         excellent_signal = corr_signal in [RelativeStrengthSignal.BEST,
                                            RelativeStrengthSignal.BETTER] and trade_score.entry_quality == EntryQuality.EXCELLENT and (
                                    trade_score.signal_strength == SignalStrength.STRONG or high_confidence_entry == True or trade_score.confidence > 70)

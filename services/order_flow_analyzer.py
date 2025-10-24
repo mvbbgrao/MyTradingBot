@@ -1,13 +1,15 @@
-from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta, timezone
-from typing import List, Dict, Optional, Protocol, Tuple
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, time, timezone
+from typing import List, Dict, Optional, Tuple, Any
 import statistics
 import math
 from enum import Enum
 from zoneinfo import ZoneInfo
-
-from typing import List, Dict
 from services.candle_models import Candle
+
+# ===================== Enums & DTOs =====================
 
 class SignalStrength(Enum):
     NO_SIGNAL = 0
@@ -24,7 +26,7 @@ class EntryQuality(Enum):
 @dataclass
 class TradeScore:
     """Comprehensive trade scoring output"""
-    entry_quality_score : float  # 0-100
+    entry_quality_score: float  # 0-100
     long_score: float  # 0-100
     short_score: float  # 0-100
     net_score: float  # -100 to +100 (positive = long bias, negative = short bias)
@@ -45,22 +47,24 @@ class TradeScore:
     stop_strategy: str  # Stop loss recommendation
     target_strategy: str  # Target recommendation
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> Dict[str, Any]:
         return {
             'entry_quality_score': round(self.entry_quality_score, 1),
             'long_score': round(self.long_score, 1),
             'short_score': round(self.short_score, 1),
             'net_score': round(self.net_score, 1),
             'confidence': round(self.confidence, 1),
-            'signal_strength': str(self.signal_strength),
-            'entry_quality': str(self.entry_quality),
+            'signal_strength': self.signal_strength.name,  # normalized enum serialization
+            'entry_quality': self.entry_quality.name,      # normalized enum serialization
             'risk_reward': round(self.risk_reward, 2),
             'primary_direction': self.primary_direction,
             'position_size': self.position_size,
             'entry_strategy': self.entry_strategy,
             'stop_strategy': self.stop_strategy,
-            'target_strategy': self.target_strategy
+            'target_strategy': self.target_strategy,
+            'components': self.components,
         }
+
 
 class OrderFlowPattern(Enum):
     INVALID = "invalid"
@@ -75,6 +79,7 @@ class OrderFlowPattern(Enum):
     NEGATIVE_DELTA = "negative_delta"
     NEUTRAL = "neutral"
 
+
 class OrderFlowSignal(Enum):
     CONTINUATION_BULLISH = "bullish_continuation_likely"
     CONTINUATION_BEARISH = "bearish_continuation_likely"
@@ -87,6 +92,7 @@ class OrderFlowSignal(Enum):
     RANGE_BOUND = "range_bound_action"
     INSUFFICIENT_DATA = "insufficient_data"
 
+
 class OrderFlowPsychology(Enum):
     BUYERS_CONTROL = "buyers_in_control"
     SELLERS_CONTROL = "sellers_in_control"
@@ -96,10 +102,12 @@ class OrderFlowPsychology(Enum):
     INDECISION = "market_indecision"
     INSUFFICIENT_DATA = "insufficient_data"
 
+
 class OrderFlowDirection(Enum):
     BULLISH = "bullish"
     BEARISH = "bearish"
     NEUTRAL = "neutral"
+
 
 class OrderFlowStrength(Enum):
     STRONG = "Strong"
@@ -119,28 +127,29 @@ class OrderFlowAnalysisResult:
     absorption_strength: int
     divergence_type: str
     divergence_strength: int
-    delta_confidence: float = 0.0  # Added
-    momentum_score: float = 0.0  # Added
-    volume_profile: Dict = None  # Added
-    order_flow_imbalance: Dict = None  # Added
+    delta_confidence: float = 0.0
+    momentum_score: float = 0.0
+    volume_profile: Optional[Dict[str, Any]] = None
+    order_flow_imbalance: Optional[Dict[str, Any]] = None
 
-    # Python
     @classmethod
-    def from_enums(cls,
-                   pattern: OrderFlowPattern,
-                   psychology: OrderFlowPsychology,
-                   signal: OrderFlowSignal,
-                   direction: OrderFlowDirection,
-                   strength: OrderFlowStrength,
-                   micro_confidence: int = 0,
-                   absorption_type: str = "none",
-                   absorption_strength: int = 0,
-                   divergence_type: str = "none",
-                   divergence_strength: int = 0,
-                   delta_confidence: float = 0.0,
-                   momentum_score: float = 0.0,
-                   volume_profile: Dict = None,
-                   order_flow_imbalance: Dict = None) -> 'OrderFlowAnalysisResult':
+    def from_enums(
+        cls,
+        pattern: OrderFlowPattern,
+        psychology: OrderFlowPsychology,
+        signal: OrderFlowSignal,
+        direction: OrderFlowDirection,
+        strength: OrderFlowStrength,
+        micro_confidence: int = 0,
+        absorption_type: str = "none",
+        absorption_strength: int = 0,
+        divergence_type: str = "none",
+        divergence_strength: int = 0,
+        delta_confidence: float = 0.0,
+        momentum_score: float = 0.0,
+        volume_profile: Optional[Dict[str, Any]] = None,
+        order_flow_imbalance: Optional[Dict[str, Any]] = None
+    ) -> 'OrderFlowAnalysisResult':
         return cls(
             pattern=pattern.value,
             psychology=psychology.value,
@@ -158,27 +167,25 @@ class OrderFlowAnalysisResult:
             order_flow_imbalance=order_flow_imbalance
         )
 
-    def to_dict(self) -> Dict[str, str]:
-        result = {
+    def to_dict(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {
             'pattern': self.pattern,
             'psychology': self.psychology,
             'signal': self.signal,
             'direction': self.direction,
             'strength': self.strength,
-            'micro_confidence': str(self.micro_confidence),
+            'micro_confidence': self.micro_confidence,
             'absorption_type': self.absorption_type,
-            'absorption_strength': str(self.absorption_strength),
+            'absorption_strength': self.absorption_strength,
             'divergence_type': self.divergence_type,
-            'divergence_strength': str(self.divergence_strength),
-            'delta_confidence': f"{self.delta_confidence:.1f}",
-            'momentum_score': f"{self.momentum_score:.2f}"
+            'divergence_strength': self.divergence_strength,
+            'delta_confidence': round(self.delta_confidence, 1),
+            'momentum_score': round(self.momentum_score, 2)
         }
-
-        if self.volume_profile:
-            result['volume_profile'] = str(self.volume_profile)
-        if self.order_flow_imbalance:
-            result['order_flow_imbalance'] = str(self.order_flow_imbalance)
-
+        if self.volume_profile is not None:
+            result['volume_profile'] = self.volume_profile
+        if self.order_flow_imbalance is not None:
+            result['order_flow_imbalance'] = self.order_flow_imbalance
         return result
 
     def get_trading_recommendation(self) -> str:
@@ -186,8 +193,8 @@ class OrderFlowAnalysisResult:
         if self.signal == OrderFlowSignal.INSUFFICIENT_DATA.value:
             return "Insufficient data for analysis"
 
-        confidence_desc = "high" if float(self.delta_confidence) >= 70 else \
-            "moderate" if float(self.delta_confidence) >= 50 else "low"
+        conf = float(self.delta_confidence)
+        confidence_desc = "high" if conf >= 70 else "moderate" if conf >= 50 else "low"
 
         action = {
             OrderFlowSignal.CONTINUATION_BULLISH.value: f"Consider long positions ({confidence_desc} confidence)",
@@ -204,6 +211,7 @@ class OrderFlowAnalysisResult:
         return action
 
 
+# ===================== Config =====================
 
 @dataclass
 class OFConfig:
@@ -218,12 +226,33 @@ class OFConfig:
     divergence_min_slope_gap: float = 1e-6
     buying_pressure_bull: float = 0.6
     buying_pressure_bear: float = 0.4
-    use_cumulative_since_start: bool = True  # cum_delta from series start (else rolling N)
+    use_cumulative_since_start: bool = True  # kept for compatibility
 
-    # --- NEW: session awareness ---
+    # Session awareness
     exchange_tz: str = "America/Los_Angeles"
     rth_start: str = "06:30"  # HH:MM 24h
     rth_end: str   = "13:00"
+
+    # Explicit lookbacks/controls for clarity
+    confidence_lookback: int = 6
+    momentum_recent: int = 3
+    momentum_earlier: int = 3
+    volume_profile_lookback: int = 10
+    delta_trend_lookback: int = 6
+
+    # --- two-bar flag tuning ---
+    flag_min_body_frac: float = 0.55  # A and C must have strong bodies
+    flag_breakout_min_body: float = 0.45  # C must be solid body
+    flag_pullback_max_retrace: float = 0.45  # B's low should not retrace >45% of A's body
+    flag_pullback_max_body: float = 0.6  # B body <= 60% of A body
+    flag_pullback_slope_max: float = 0.35  # max downward slope of B vs A's height (shallow)
+    flag_vol_spike_z: float = 1.0  # A volume spike threshold
+    flag_vol_dryup_z: float = -0.2  # B relative volume dry-up (z vs session mean)
+    flag_breakout_reexpansion_z: float = 0.5  # C volume re-expansion threshold
+    flag_breakout_close_pct: float = 0.2  # C must close in top 20% of its range (or bottom for bears)
+
+
+# ===================== Analyzer =====================
 
 class OrderFlowAnalyzer:
     def __init__(self, cfg: OFConfig = OFConfig()):
@@ -234,149 +263,105 @@ class OrderFlowAnalyzer:
         self._rth_start_t = time(hh1, mm1)
         self._rth_end_t   = time(hh2, mm2)
 
-    # ------------------------ utilities ------------------------
+    # -------- utilities --------
     @staticmethod
-    def _eps() -> float:
-        return 1e-9
+    def _eps() -> float: return 1e-9
 
     @staticmethod
-    def _safe_range(c) -> float:
+    def _safe_range(c: Candle) -> float:
         return max(c.high - c.low, 1e-9)
 
     @staticmethod
-    def _clv(c) -> float:
+    def _clv(c: Candle) -> float:
         """Enhanced CLV with doji handling"""
         rng = c.high - c.low
         if rng < 1e-9:
-            return 0.0  # Doji candle
-
-        # Standard CLV
-        if c.high == c.low:
             return 0.0
-
-        # Alternative: Use weighted CLV considering body position
-        body_mid = (c.open + c.close) / 2
+        body_mid = (c.open + c.close) / 2.0
         return (2 * body_mid - c.high - c.low) / rng
 
     @staticmethod
     def _linreg_slope(vals: List[float]) -> float:
         n = len(vals)
-        if n < 2:
-            return 0.0
-        mean_x = (n - 1) / 2
+        if n < 2: return 0.0
+        mean_x = (n - 1) / 2.0
         mean_y = sum(vals) / n
-        num = 0.0
-        den = 0.0
+        num = 0.0; den = 0.0
         for i, y in enumerate(vals):
             dx = i - mean_x
             num += dx * (y - mean_y)
             den += dx * dx
         return num / (den or 1e-9)
 
-    # ------------------------ enrichment ------------------------
-    def _enrich_geometry(self, c) -> None:
+    # -------- geometry/delta/volatility enrichment --------
+    def _enrich_geometry(self, c: Candle) -> None:
         rng = self._safe_range(c)
         body = abs(c.close - c.open)
-        c.range = rng
-        c.body = body
-        c.body_frac = body / rng
-        c.upper_wick = c.high - max(c.open, c.close)
-        c.lower_wick = min(c.open, c.close) - c.low
-        # buying pressure in [0,1]
-        c.buying_pressure = max(0.0, min(1.0, (c.close - c.low) / rng))
+        setattr(c, "range", rng)
+        setattr(c, "body", body)
+        setattr(c, "body_frac", body / rng)
+        setattr(c, "upper_wick", c.high - max(c.open, c.close))
+        setattr(c, "lower_wick", min(c.open, c.close) - c.low)
+        setattr(c, "buying_pressure", max(0.0, min(1.0, (c.close - c.low) / rng)))
 
-    def _enrich_delta_calculations(self, c) -> None:
-        # 1. CLV-based delta (simple, always works)
-        c.clv = self._clv(c)
-        c.delta_proxy = c.clv * (c.volume or 0.0)
-
-        # 2. VWAP-style delta (more sophisticated)
-        c.vwap_delta = self._calculate_vwap_delta(c)
-
-        # 3. Composite delta (weighted average)
-        c.composite_delta = (c.delta_proxy * 0.4 + c.vwap_delta * 0.6)
-
-        # 4. Delta confidence score
-        c.delta_confidence = self._calculate_delta_confidence(c)
-
-    def _calculate_delta_confidence(self, c) -> float:
-        """How confident are we in our delta estimation?"""
-        confidence = 0.5  # Base confidence
-
-        # Higher confidence if deltas agree
-        if c.delta_proxy * c.vwap_delta > 0:  # Same sign
-            correlation = min(abs(c.delta_proxy), abs(c.vwap_delta)) / \
-                          max(abs(c.delta_proxy), abs(c.vwap_delta))
-            confidence += correlation * 0.3
-
-        # Higher confidence with clear directional bars
-        if c.body_frac > 0.7:  # Strong body
-            confidence += 0.2
-
-        return min(1.0, confidence)
-
-    def _calculate_vwap_delta(self, c) -> float:
-        """More accurate delta using VWAP principles"""
-        if not c.volume or c.volume == 0:
+    def _calculate_vwap_delta(self, c: Candle) -> float:
+        if not c.volume:
             return 0.0
-
-        # Estimate buy/sell volume distribution
         rng = self._safe_range(c)
-
-        if c.close > c.open:  # Bullish bar
-            # Assume more buying happened above midpoint
+        if c.close > c.open:
             buy_ratio = 0.5 + (c.close - c.open) / (2 * rng)
-        elif c.close < c.open:  # Bearish bar
-            # Assume more selling happened below midpoint
+        elif c.close < c.open:
             buy_ratio = 0.5 - (c.open - c.close) / (2 * rng)
-        else:  # Doji
+        else:
             buy_ratio = 0.5
-
-        buy_vol = c.volume * buy_ratio
-        sell_vol = c.volume * (1 - buy_ratio)
-
+        buy_vol = (c.volume or 0.0) * buy_ratio
+        sell_vol = (c.volume or 0.0) * (1 - buy_ratio)
         return buy_vol - sell_vol
 
-    def calculate_momentum_score(self, candles: List["Candle"]) -> float:
-        """Calculate momentum using price and volume"""
-        if len(candles) < 3:
-            return 0.0
+    def _calculate_delta_confidence_bar(self, c: Candle) -> float:
+        """Per-bar confidence in delta (0..1)."""
+        confidence = 0.5
+        dp = getattr(c, 'delta_proxy', 0.0)
+        vd = getattr(c, 'vwap_delta', 0.0)
+        if dp * vd > 0:  # agree on sign
+            smaller = min(abs(dp), abs(vd))
+            larger = max(abs(dp), abs(vd)) or 1.0
+            correlation = smaller / larger
+            confidence += correlation * 0.3
+        if getattr(c, 'body_frac', 0.0) > 0.7:
+            confidence += 0.2
+        return min(1.0, confidence)
 
-        recent = candles[-3:]
+    def _enrich_delta_calculations(self, c: Candle) -> None:
+        setattr(c, "clv", self._clv(c))
+        setattr(c, "delta_proxy", c.clv * (c.volume or 0.0))
+        setattr(c, "vwap_delta", self._calculate_vwap_delta(c))
+        setattr(c, "composite_delta", (c.delta_proxy * 0.4 + c.vwap_delta * 0.6))
+        setattr(c, "delta_confidence", self._calculate_delta_confidence_bar(c))
 
-        # Price momentum
-        price_changes = [(recent[i].close - recent[i - 1].close) / recent[i - 1].close
-                         for i in range(1, len(recent))]
-        avg_price_change = sum(price_changes) / len(price_changes)
-
-        # Volume momentum
-        vol_changes = [(recent[i].volume - recent[i - 1].volume) / max(recent[i - 1].volume, 1)
-                       for i in range(1, len(recent))]
-        avg_vol_change = sum(vol_changes) / len(vol_changes)
-
-        # Combined score (-1 to 1)
-        momentum = (avg_price_change * 100) * (1 + avg_vol_change)
-        return max(-1, min(1, momentum))
-
-    def _enrich_volume_context(self, candles: List["Candle"], i: int) -> None:
+    def _enrich_volume_context(self, candles: List[Candle], i: int) -> None:
         c = candles[i]
         lb_start = max(0, i - self.cfg.vol_lookback)
-        window = candles[lb_start:i]  # exclude current
+        window = candles[lb_start:i]
         vols = [w.volume or 0.0 for w in window] or [0.0]
         mu = statistics.mean(vols)
         sd = statistics.pstdev(vols) if len(vols) > 1 else 0.0
-        c.vol_mean = mu
-        c.vol_std = sd
-        c.vol_z = ((c.volume or 0.0) - mu) / (sd or 1e-9)
+        setattr(c, "vol_mean", mu)
+        setattr(c, "vol_std", sd)
+        setattr(c, "vol_z", ((c.volume or 0.0) - mu) / (sd or 1e-9))
 
-    def _enrich_volatility_context(self, c) -> None:
-        if c.atr and c.atr > 0:
-            c.range_vs_atr = (c.range or 0.0) / (c.atr or 1e-9)
-            c.atr_percent_of_price = (c.atr or 0.0) / (c.close or 1e-9)
+    def _enrich_volatility_context(self, c: Candle, candles: Optional[List[Candle]] = None) -> None:
+        atr = getattr(c, 'atr', None)
+        if atr is None and candles is not None:
+            atr = self._calculate_simple_atr(candles)
+        if atr and atr > 0:
+            setattr(c, "range_vs_atr", (c.range or 0.0) / (atr or 1e-9))
+            setattr(c, "atr_percent_of_price", (atr or 0.0) / (c.close or 1e-9))
         else:
-            c.range_vs_atr = None
-            c.atr_percent_of_price = None
-    # ---------- time/session helpers ----------
+            setattr(c, "range_vs_atr", None)
+            setattr(c, "atr_percent_of_price", None)
+
+    # -------- time/session helpers --------
     def _to_exchange(self, dt: datetime) -> datetime:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
@@ -390,195 +375,106 @@ class OrderFlowAnalyzer:
         t = edt.time()
         return (t >= self._rth_start_t) and (t < self._rth_end_t)
 
-    def group_sessions(
-        self,
-        candles: List["Candle"],
-        include_eth: bool = False
-    ) -> Dict[str, List[int]]:
+    def group_sessions(self, candles: List[Candle], include_eth: bool = False) -> Dict[str, List[int]]:
         """
         Return a mapping of session_id -> indices of candles belonging to that session.
-        If include_eth=False, only include bars inside RTH.
+        Always sets session fields on the candle.
         """
         buckets: Dict[str, List[int]] = {}
         for i, c in enumerate(candles):
             sid = self._session_id(c.timestamp)
             in_rth = self._in_rth(c.timestamp)
-            if hasattr(c, "session_id"):
-                c.session_id = sid
-            if hasattr(c, "in_rth"):
-                c.in_rth = in_rth
+            setattr(c, "session_id", sid)
+            setattr(c, "in_rth", in_rth)
             if include_eth or in_rth:
                 buckets.setdefault(sid, []).append(i)
         return buckets
 
-    def enrich_all_sessions(
-        self,
-        candles: List["Candle"],
-        include_eth: bool = False,
-        vol_lookback_in_session: Optional[int] = None
-    ) -> List["Candle"]:
-        """
-        Enriches *every* session found in 'candles' in-place.
-        - Computes geometry, CLV*volume, volatility context for each candle.
-        - For each session, computes per-session rolling volume stats and cumulative delta,
-          resetting cum-delta at the session start.
-        """
-        if not candles:
-            return candles
-
-        # First pass: per-candle geometry & order-flow proxy (cheap O(n))
-        for c in candles:
-            self._enrich_geometry(c)
-            self._enrich_delta_calculations(c)
-            self._enrich_volatility_context(c)
-
-        # Group by session
-        buckets = self.group_sessions(candles, include_eth=include_eth)
-        lb_default = vol_lookback_in_session or self.cfg.vol_lookback
-
-        # Per-session pass: rolling volume stats + cum_delta_session
-        for sid, idxs in buckets.items():
-            if not idxs:
-                continue
-            cum = 0.0
-            for j, i in enumerate(idxs):
-                c = candles[i]
-                # session index tag
-                if hasattr(c, "session_index"):
-                    c.session_index = j
-
-                # rolling volume window (exclude current)
-                w_start = max(0, j - lb_default)
-                window_idxs = idxs[w_start:j]
-                vols = [(candles[k].volume or 0.0) for k in window_idxs] or [0.0]
-                mu = statistics.mean(vols)
-                sd = statistics.pstdev(vols) if len(vols) > 1 else 0.0
-                vol_z = ((c.volume or 0.0) - mu) / (sd or 1e-9)
-
-                # session cumulative delta (reset at session start)
-                cum += (c.delta_proxy or 0.0)
-
-
-                # write into session-specific fields if available; fallback to generic
-                if hasattr(c, "cum_delta_session"):
-                    c.cum_delta_session = cum
-                else:
-                    c.cum_delta = cum  # fallback
-
-                if hasattr(c, "vol_mean_session"):
-                    c.vol_mean_session = mu
-                    c.vol_std_session = sd
-                    c.vol_z_session = vol_z
-                else:
-                    c.vol_mean = mu
-                    c.vol_std = sd
-                    c.vol_z = vol_z
-        return candles
-
-    # Optional: have your main analyzer prefer session cum-delta if present
-    def _get_recent_session_cumdelta_and_bp(self, candles: List["Candle"], k: int = 3) -> Tuple[float, float]:
-        recent = candles[-k:]
-        # prefer session cum; otherwise use per-bar delta sum
-        cumdelta_recent = sum((c.delta_proxy or 0.0) for c in recent)
-        avg_bp_recent = sum((c.buying_pressure or 0.5) for c in recent) / max(1, len(recent))
-        return cumdelta_recent, avg_bp_recent
-
-    def find_today_session_indices(self, candles: List["Candle"], now: Optional[datetime] = None) -> List[int]:
-        """Return indices belonging to *today’s* RTH session in exchange TZ."""
+    def find_today_session_indices(self, candles: List[Candle], now: Optional[datetime] = None) -> List[int]:
         if not candles:
             return []
         now = now or datetime.now(timezone.utc)
         today_id = self._session_id(now)
-        idxs = []
+        idxs: List[int] = []
         for i, c in enumerate(candles):
-            sid = self._session_id(c.timestamp)
-            if sid == today_id and self._in_rth(c.timestamp):
+            if self._session_id(c.timestamp) == today_id and self._in_rth(c.timestamp):
                 idxs.append(i)
         return idxs
 
-    # ---------- NEW: session-scoped enrichment ----------
-    def enrich_session_today(self, candles: List["Candle"], now: Optional[datetime] = None, vol_lookback_in_session: Optional[int] = None) -> None:
-        """Enrich only today’s RTH candles and compute session-scoped aggregates (cum delta / vol stats)."""
-        if not candles:
-            return
-        idxs = self.find_today_session_indices(candles, now=now)
+    # -------- session/window enrichment (DRY primitive) --------
+    def _enrich_session_window(self, candles: List[Candle], idxs: List[int], vol_lookback_in_session: Optional[int] = None) -> None:
         if not idxs:
             return
-
-        # Session window (contiguous subset for today’s RTH)
-        start_i, end_i = idxs[0], idxs[-1]
-        subset = candles[start_i:end_i+1]
         lb = vol_lookback_in_session or self.cfg.vol_lookback
 
-        # First pass: per-candle geometry & proxy
-        for c in subset:
+        # First pass
+        for j, i in enumerate(idxs):
+            c = candles[i]
             self._enrich_geometry(c)
             self._enrich_delta_calculations(c)
-            self._enrich_volatility_context(c)
-            # Optional markers:
-            # c.session_id = self._session_id(c.timestamp)
-            # c.in_rth = True
+            self._enrich_volatility_context(c, candles=candles)
+            setattr(c, "session_index", j)
 
-        # Second pass: session-scoped rolling stats + cumulative delta (reset at session start)
+        # Rolling volume stats + session cumulative delta
         cum = 0.0
-        for j, c in enumerate(subset):
-            # volumes in-session lookback (exclude current)
+        for j, i in enumerate(idxs):
+            c = candles[i]
             w_start = max(0, j - lb)
-            vols = [(subset[k].volume or 0.0) for k in range(w_start, j)] or [0.0]
+            window_idxs = idxs[w_start:j]
+            vols = [(candles[k].volume or 0.0) for k in window_idxs] or [0.0]
             mu = statistics.mean(vols)
             sd = statistics.pstdev(vols) if len(vols) > 1 else 0.0
             vol_z = ((c.volume or 0.0) - mu) / (sd or 1e-9)
 
             cum += (c.delta_proxy or 0.0)
 
-            # write session-scoped fields
-            # If you didn't add the optional fields, you can repurpose existing ones or store in notes.
-            if hasattr(c, "cum_delta_session"):
-                c.cum_delta_session = cum
-            else:
-                c.cum_delta = cum  # fallback: overload your existing cum_delta as session-cum
+            setattr(c, "cum_delta_session", cum)
+            setattr(c, "cum_delta", cum)  # generic fallback
 
-            if hasattr(c, "vol_mean_session"):
-                c.vol_mean_session = mu
-                c.vol_std_session = sd
-                c.vol_z_session = vol_z
-            else:
-                # fallback to the generic fields, but now they reflect session context
-                c.vol_mean = mu
-                c.vol_std = sd
-                c.vol_z = vol_z
+            setattr(c, "vol_mean_session", mu)
+            setattr(c, "vol_std_session", sd)
+            setattr(c, "vol_z_session", vol_z)
+            # Provide generic fallbacks (useful if callers expect these)
+            setattr(c, "vol_mean", mu)
+            setattr(c, "vol_std", sd)
+            setattr(c, "vol_z", vol_z)
 
-            if hasattr(c, "session_index"):
-                c.session_index = j
+    # -------- public enrichment APIs --------
+    def enrich_all_sessions(self, candles: List[Candle], include_eth: bool = False, vol_lookback_in_session: Optional[int] = None) -> List[Candle]:
+        if not candles:
+            return candles
+        buckets = self.group_sessions(candles, include_eth=include_eth)
+        for _, idxs in buckets.items():
+            self._enrich_session_window(candles, idxs, vol_lookback_in_session=vol_lookback_in_session)
+        return candles
 
-    # def _enrich_cum_delta(self, candles: List["Candle"], i: int) -> None:
-    #     c = candles[i]
-    #     if self.cfg.use_cumulative_since_start:
-    #         c.cum_delta = sum((x.delta_proxy or 0.0) for x in candles[:i+1])
-    #     else:
-    #         lb_start = max(0, i - self.cfg.divergence_lookback + 1)
-    #         c.cum_delta = sum((x.delta_proxy or 0.0) for x in candles[lb_start:i+1])
-    def _enrich_cum_delta(self, candles: List["Candle"], i: int) -> None:
-        """Fixed version with proper session reset"""
-        c = candles[i]
+    def enrich_session_today(self, candles: List[Candle], now: Optional[datetime] = None, vol_lookback_in_session: Optional[int] = None) -> None:
+        idxs = self.find_today_session_indices(candles, now=now)
+        if idxs:
+            self._enrich_session_window(candles, idxs, vol_lookback_in_session)
 
-        if i == 0:
-            c.cum_delta = c.delta_proxy or 0.0
+    def _enrich_last_session(self, candles: List[Candle], include_eth: bool = False, vol_lookback_in_session: Optional[int] = None) -> None:
+        if not candles:
             return
+        buckets = self.group_sessions(candles, include_eth=include_eth)
+        sid = self._session_id(candles[-1].timestamp)
+        idxs = buckets.get(sid, [])
+        self._enrich_session_window(candles, idxs, vol_lookback_in_session)
 
-        prev_candle = candles[i - 1]
-        current_session = self._session_id(c.timestamp)
-        prev_session = self._session_id(prev_candle.timestamp)
-
-        if current_session != prev_session:
-            # New session - reset
-            c.cum_delta = c.delta_proxy or 0.0
+    def _enrich_cum_delta(self, candles: List[Candle], i: int) -> None:
+        """Per-bar cum-delta with session reset (fallback path for enrich_series)."""
+        c = candles[i]
+        if i == 0:
+            setattr(c, "cum_delta", c.delta_proxy or 0.0)
+            return
+        prev = candles[i - 1]
+        if self._session_id(c.timestamp) != self._session_id(prev.timestamp):
+            setattr(c, "cum_delta", c.delta_proxy or 0.0)
         else:
-            # Same session - accumulate from previous
-            c.cum_delta = (prev_candle.cum_delta or 0.0) + (c.delta_proxy or 0.0)
+            setattr(c, "cum_delta", (getattr(prev, "cum_delta", 0.0) or 0.0) + (c.delta_proxy or 0.0))
 
-    def enrich_series(self, candles: List["Candle"]) -> None:
-        """Populate all self-sufficient fields on each candle, in-place."""
+    def enrich_series(self, candles: List[Candle]) -> None:
+        """Populate fields in-place (non-session aware volume window)."""
         if not candles:
             return
         for i in range(len(candles)):
@@ -586,28 +482,34 @@ class OrderFlowAnalyzer:
             self._enrich_geometry(c)
             self._enrich_delta_calculations(c)
             self._enrich_volume_context(candles, i)
-            self._enrich_volatility_context(c)
+            self._enrich_volatility_context(c, candles=candles)
             self._enrich_cum_delta(candles, i)
-            # housekeeping
-            c.lookback_used = self.cfg.divergence_lookback
+            setattr(c, "lookback_used", self.cfg.divergence_lookback)
 
-    # ------------------------ detectors (use enriched fields) ------------------------
-    def detect_absorption_from_fields(self, candles: List["Candle"]) -> Dict:
+    # -------- higher-level helpers --------
+    def _get_recent_session_cumdelta_and_bp(self, candles: List[Candle], k: int = 3) -> Tuple[float, float]:
+        recent = candles[-k:]
+        cumdelta_recent = sum((getattr(c, 'delta_proxy', 0.0) or 0.0) for c in recent)
+        avg_bp_recent = sum((getattr(c, 'buying_pressure', 0.5) or 0.5) for c in recent) / max(1, len(recent))
+        return cumdelta_recent, avg_bp_recent
+
+    # -------- detectors --------
+    def detect_absorption_from_fields(self, candles: List[Candle]) -> Dict[str, Any]:
         if not candles:
             return {'type': 'none', 'strength': 0}
         c = candles[-1]
-        small_progress = (c.body_frac is not None and c.body_frac < self.cfg.small_body_frac_of_range)
-        small_vs_atr = (c.range_vs_atr is not None and c.range_vs_atr < 0.7)
+        small_progress = (getattr(c, 'body_frac', None) is not None and c.body_frac < self.cfg.small_body_frac_of_range)
+        small_vs_atr = (getattr(c, 'range_vs_atr', None) is not None and (c.range_vs_atr or 0) < 0.7)
         wick_ratio = 0.0
-        if c.range and c.range > 0:
-            wick_ratio = max(c.upper_wick or 0.0, c.lower_wick or 0.0) / c.range
+        if getattr(c, 'range', 0.0) > 0:
+            wick_ratio = max(getattr(c, 'upper_wick', 0.0) or 0.0, getattr(c, 'lower_wick', 0.0) or 0.0) / c.range
 
-        if (c.vol_z or 0.0) >= self.cfg.vol_z_spike and (small_progress or small_vs_atr or wick_ratio >= self.cfg.wick_ratio_threshold):
-            bp = c.buying_pressure or 0.5
-            # score components
+        vz = getattr(c, 'vol_z_session', getattr(c, 'vol_z', 0.0))
+        if (vz or 0.0) >= self.cfg.vol_z_spike and (small_progress or small_vs_atr or wick_ratio >= self.cfg.wick_ratio_threshold):
+            bp = getattr(c, 'buying_pressure', 0.5) or 0.5
             strength = int(min(100,
-                               (max(0.0, (c.vol_z or 0.0)) + 1.0) * 20
-                               + max(0.0, (1.0 - (c.body_frac or 0.0))) * 30
+                               (max(0.0, vz) + 1.0) * 20
+                               + max(0.0, (1.0 - (getattr(c, 'body_frac', 0.0) or 0.0))) * 30
                                + wick_ratio * 30))
             if bp > 0.7:
                 return {'type': 'buying_absorption', 'strength': strength,
@@ -619,18 +521,175 @@ class OrderFlowAnalyzer:
                     'description': 'High volume with indecision'}
         return {'type': 'none', 'strength': 0}
 
-    def detect_microstructure_from_fields(self, candles: List["Candle"]) -> Dict:
+    def _detect_two_bar_flag(self, candles: List[Candle]) -> Dict[str, any]:
+        """
+        High-quality 2-bull-bar (and 2-bear-bar) flag detection on the last 3 bars:
+        A (impulse), B (pullback), C (breakout).
+        Returns {pattern, side, confidence, description} or {'pattern':'none', 'confidence':0}.
+        """
+        if len(candles) < 3:
+            return {'pattern': 'none', 'confidence': 0}
+
+        A, B, C = candles[-3], candles[-2], candles[-1]
+        # Precomputed enrich fields expected: body_frac, range, vol_z_session (or vol_z), etc.
+        get_vz = lambda x: getattr(x, 'vol_z_session', getattr(x, 'vol_z', 0.0)) or 0.0
+
+        # Quick geometry
+        A_body = abs(A.close - A.open)
+        B_body = abs(B.close - B.open)
+        C_body = abs(C.close - C.open)
+        A_range = max(getattr(A, 'range', A.high - A.low), 1e-9)
+        B_range = max(getattr(B, 'range', B.high - B.low), 1e-9)
+        C_range = max(getattr(C, 'range', C.high - C.low), 1e-9)
+
+        A_bf = getattr(A, 'body_frac', A_body / A_range)
+        B_bf = getattr(B, 'body_frac', B_body / B_range)
+        C_bf = getattr(C, 'body_frac', C_body / C_range)
+
+        # Volume z-scores
+        A_vz = get_vz(A);
+        B_vz = get_vz(B);
+        C_vz = get_vz(C)
+
+        cfg = self.cfg
+
+        # -------- Bullish two-bar flag conditions --------
+        is_A_bull = A.close > A.open
+        is_C_bull = C.close > C.open
+
+        bull_break = (
+                is_A_bull and is_C_bull
+                and A_bf >= cfg.flag_min_body_frac
+                and C_bf >= cfg.flag_breakout_min_body
+                and C.close > max(A.high, B.high)  # true breakout
+        )
+
+        # B: shallow pullback, small body, mild down slope
+        # retrace depth: how deep B went vs A's body (use low)
+        if A_body > 0:
+            retrace_depth = (A.close - B.low) / A_body  # 0..>1; larger is shallower. We want not too deep.
+            # But above formula increases when B.low is high; invert a bit:
+            retrace_ratio = 1.0 - min(1.0, max(0.0, (B.low - min(A.open, A.close)) / max(A_body, 1e-9)))
+        else:
+            retrace_ratio = 1.0
+
+        # slope: B close relative to A range (prefer small downward drift)
+        pullback_slope = (B.close - A.close) / A_range  # negative is downward; we want modestly negative
+        bull_quality = False
+        if bull_break:
+            bull_quality = (
+                    B_body <= cfg.flag_pullback_max_body * A_body and
+                    retrace_ratio <= cfg.flag_pullback_max_retrace and
+                    pullback_slope >= -cfg.flag_pullback_slope_max  # not too steep down
+            )
+
+        # Volume pattern: expand (A), dry up (B), re-expand (C)
+        bull_volume_ok = (
+                    A_vz >= cfg.flag_vol_spike_z and B_vz <= cfg.flag_vol_dryup_z and C_vz >= cfg.flag_breakout_reexpansion_z)
+
+        # Breakout close near high
+        C_close_loc = (C.close - C.low) / C_range
+        bull_close_ok = C_close_loc >= (1.0 - cfg.flag_breakout_close_pct)
+
+        is_bull_flag = bull_break and bull_quality and bull_volume_ok and bull_close_ok
+
+        # -------- Bearish mirror --------
+        is_A_bear = A.close < A.open
+        is_C_bear = C.close < C.open
+
+        bear_break = (
+                is_A_bear and is_C_bear
+                and A_bf >= cfg.flag_min_body_frac
+                and C_bf >= cfg.flag_breakout_min_body
+                and C.close < min(A.low, B.low)
+        )
+
+        if A_body > 0:
+            retrace_ratio_bear = 1.0 - min(1.0, max(0.0, (max(A.open, A.close) - B.high) / max(A_body, 1e-9)))
+        else:
+            retrace_ratio_bear = 1.0
+
+        pullback_slope_bear = (B.close - A.close) / A_range  # expect modestly positive (upward) slope
+        bear_quality = False
+        if bear_break:
+            bear_quality = (
+                    B_body <= cfg.flag_pullback_max_body * A_body and
+                    retrace_ratio_bear <= cfg.flag_pullback_max_retrace and
+                    pullback_slope_bear <= cfg.flag_pullback_slope_max
+            )
+
+        C_close_loc_bear = (C.high - C.close) / C_range
+        bear_close_ok = C_close_loc_bear >= (1.0 - cfg.flag_breakout_close_pct)
+        bear_volume_ok = (
+                    A_vz <= -cfg.flag_vol_spike_z and B_vz >= -cfg.flag_vol_dryup_z and C_vz <= -cfg.flag_breakout_reexpansion_z)
+
+        is_bear_flag = bear_break and bear_quality and bear_volume_ok and bear_close_ok
+
+        # -------- Confidence score (shared logic) --------
+        def score_flag(is_flag: bool, A_bf: float, C_bf: float, B_body: float, A_body: float,
+                       volA: float, volB: float, volC: float, close_loc_ok: bool) -> int:
+            if not is_flag:
+                return 0
+            score = 0.0
+            # body dominance
+            score += 20.0 * min(1.0, max(0.0, (A_bf - 0.5) / 0.5))
+            score += 25.0 * min(1.0, max(0.0, (C_bf - 0.45) / 0.55))
+            # small pullback body
+            if A_body > 0:
+                score += 15.0 * min(1.0,
+                                    max(0.0, (1.0 - (B_body / (A_body * (self.cfg.flag_pullback_max_body or 1.0))))))
+            # volume pattern
+            score += 20.0 * min(1.0, max(0.0, (volA - self.cfg.flag_vol_spike_z + 1.0) / 2.0))
+            score += 10.0 * min(1.0, max(0.0, (self.cfg.flag_vol_dryup_z - volB + 1.0) / 2.0))
+            score += 15.0 * min(1.0, max(0.0, (volC - self.cfg.flag_breakout_reexpansion_z + 1.0) / 2.0))
+            # close location
+            if close_loc_ok:
+                score += 15.0
+            # session boost
+            if getattr(candles[-1], 'in_rth', False):
+                score += 5.0
+            # clamp
+            return int(min(100.0, max(0.0, score)))
+
+        if is_bull_flag:
+            conf = score_flag(True, A_bf, C_bf, B_body, A_body, A_vz, B_vz, C_vz, bull_close_ok)
+            return {
+                'pattern': 'two_bar_bull_flag',
+                'side': 'bull',
+                'confidence': max(80, conf),
+                'description': 'Two-bar bull flag: expand → dry-up → re-expand with clean breakout'
+            }
+
+        if is_bear_flag:
+            conf = score_flag(True, A_bf, C_bf, B_body, A_body, -A_vz, -B_vz, -C_vz, bear_close_ok)
+            return {
+                'pattern': 'two_bar_bear_flag',
+                'side': 'bear',
+                'confidence': max(80, conf),
+                'description': 'Two-bar bear flag: expand → dry-up → re-expand with clean breakdown'
+            }
+
+        return {'pattern': 'none', 'confidence': 0}
+
+    def detect_microstructure_from_fields(self, candles: List[Candle]) -> Dict[str, Any]:
         n = len(candles)
         if n < 3:
             return {'pattern': 'none', 'confidence': 0}
-        patterns = []
-
-        # Inside-bar + breakout (confirm on third bar if configured)
+        patterns: List[Dict[str, Any]] = []
+        # NEW: dedicated two-bar flag detector (higher priority than generic)
+        tb = self._detect_two_bar_flag(candles)
+        if tb.get('pattern') != 'none':
+            # Normalize to existing return shape
+            patterns.append({
+                'pattern': tb['pattern'],
+                'confidence': tb.get('confidence', 0),
+                'description': tb.get('description', '')
+            })
+        # Inside-bar + breakout
         if n >= 3 and self.cfg.breakout_confirm:
             c1, c2, c3 = candles[-3], candles[-2], candles[-1]
             is_inside = (c2.high <= c1.high) and (c2.low >= c1.low)
-            # body fraction threshold for the breakout bar
-            c3_body_frac = (c3.body_frac or 0.0)
+            c3_body_frac = (getattr(c3, 'body_frac', 0.0) or 0.0)
             bull_break = c3.close > c1.high and c3_body_frac >= self.cfg.inside_breakout_min_body
             bear_break = c3.close < c1.low  and c3_body_frac >= self.cfg.inside_breakout_min_body
             if is_inside and bull_break:
@@ -675,17 +734,16 @@ class OrderFlowAnalyzer:
 
         return max(patterns, key=lambda x: x['confidence']) if patterns else {'pattern': 'none', 'confidence': 0}
 
-    def calculate_delta_divergence_from_fields(self, candles: List["Candle"]) -> Dict:
+    def calculate_delta_divergence_from_fields(self, candles: List[Candle]) -> Dict[str, Any]:
         n = len(candles)
         look = self.cfg.divergence_lookback
         if n < max(6, look):
             return {'type': 'none', 'strength': 0}
         window = candles[-look:]
         prices = [c.close for c in window]
-        deltas = [(c.delta_proxy or 0.0) for c in window]
+        deltas = [(getattr(c, 'delta_proxy', 0.0) or 0.0) for c in window]
         price_slope = self._linreg_slope(prices)
         delta_slope = self._linreg_slope(deltas)
-        # create a relative strength measure
         scale = abs(price_slope) + abs(delta_slope) + 1e-9
         strength = int(min(100, 100 * abs(price_slope - delta_slope) / (2 * scale)))
         if price_slope < -self.cfg.divergence_min_slope_gap and delta_slope > self.cfg.divergence_min_slope_gap:
@@ -696,474 +754,339 @@ class OrderFlowAnalyzer:
                     'description': 'Price trending up while delta proxy trends down'}
         return {'type': 'none', 'strength': 0}
 
-    def _is_enriched(self, c) -> bool:
-        # Sentinel check on the last candle
-        have_geom = (getattr(c, "range", None) is not None) and (getattr(c, "delta_proxy", None) is not None)
-        have_cum = (getattr(c, "cum_delta_session", None) is not None) or (getattr(c, "cum_delta", None) is not None)
-        have_volz = (getattr(c, "vol_z_session", None) is not None) or (getattr(c, "vol_z", None) is not None)
-        return have_geom and have_cum and have_volz
-
-    def _enrich_last_session(self, candles, include_eth: bool = False,
-                             vol_lookback_in_session: int | None = None) -> None:
-        if not candles:
-            return
-        # Group sessions and find the current (last) session indices
-        buckets = self.group_sessions(candles, include_eth=include_eth)
-        sid = self._session_id(candles[-1].timestamp)
-        idxs = buckets.get(sid, [])
-        if not idxs:
-            return
-
-        # Enrich only this session (idempotent; cheap)
-        lb = vol_lookback_in_session or self.cfg.vol_lookback
-
-        # geometry, of-proxy, vol context per candle (safe to recompute)
-        for i in idxs:
-            c = candles[i]
-            self._enrich_geometry(c)
-            self._enrich_delta_calculations(c)
-            self._enrich_volatility_context(c)
-
-        # session-scoped rolling stats + cumulative delta (reset at session start)
-        cum = 0.0
-        for j, i in enumerate(idxs):
-            c = candles[i]
-            if hasattr(c, "session_index"):
-                c.session_index = j
-
-            w_start = max(0, j - lb)
-            vols = [(candles[k].volume or 0.0) for k in idxs[w_start:j]] or [0.0]
-            mu = statistics.mean(vols)
-            sd = statistics.pstdev(vols) if len(vols) > 1 else 0.0
-            vol_z = ((c.volume or 0.0) - mu) / (sd or 1e-9)
-
-            cum += (c.delta_proxy or 0.0)
-
-            if hasattr(c, "cum_delta_session"):
-                c.cum_delta_session = cum
-            else:
-                c.cum_delta = cum  # fallback
-
-            if hasattr(c, "vol_mean_session"):
-                c.vol_mean_session = mu
-                c.vol_std_session = sd
-                c.vol_z_session = vol_z
-            else:
-                c.vol_mean = mu
-                c.vol_std = sd
-                c.vol_z = vol_z
-
-
-    def _calculate_delta_agreement(self, c) -> float:
-        """
-        Score how well different delta calculations agree
-        """
+    # -------- confidence components --------
+    def _calculate_delta_agreement(self, c: Candle) -> float:
         if not (hasattr(c, 'delta_proxy') and hasattr(c, 'vwap_delta')):
-            return 50.0  # Neutral if we only have one type
-
-        dp = c.delta_proxy or 0
-        vd = c.vwap_delta or 0
-
-        # Check if they agree on direction
-        if dp * vd > 0:  # Same sign
-            # Calculate magnitude agreement
-            if abs(dp) > 0 or abs(vd) > 0:
-                smaller = min(abs(dp), abs(vd))
-                larger = max(abs(dp), abs(vd))
-                magnitude_agreement = (smaller / larger) if larger > 0 else 0
-
-                # Base score for directional agreement
-                score = 60.0
-                # Add up to 40 points for magnitude agreement
-                score += magnitude_agreement * 40.0
-            else:
-                score = 50.0  # Both near zero
+            return 50.0
+        dp = getattr(c, 'delta_proxy', 0.0) or 0.0
+        vd = getattr(c, 'vwap_delta', 0.0) or 0.0
+        if dp * vd > 0:
+            smaller = min(abs(dp), abs(vd))
+            larger = max(abs(dp), abs(vd)) or 1.0
+            magnitude_agreement = (smaller / larger)
+            score = 60.0 + magnitude_agreement * 40.0
         else:
-            # Disagree on direction - major confidence hit
             score = 20.0
-            # Small disagreement is less bad
-            if abs(dp - vd) < c.volume * 0.1:
+            if abs(dp - vd) < (getattr(c, 'volume', 0.0) or 0.0) * 0.1:
                 score = 40.0
-
         return score
 
-    def _calculate_price_action_clarity(self, c) -> float:
-        """
-        Score based on how clear the price action is
-        """
+    def _calculate_price_action_clarity(self, c: Candle) -> float:
         score = 0.0
-
-        # 1. Body to range ratio (40 points)
-        if hasattr(c, 'body_frac'):
-            # Strong body = clearer direction
-            if c.body_frac > 0.7:
-                score += 40.0
-            elif c.body_frac > 0.5:
-                score += 30.0
-            elif c.body_frac > 0.3:
-                score += 20.0
-            else:
-                score += 10.0  # Doji/small body
-
-        # 2. Wick analysis (30 points)
-        upper_wick_ratio = (c.upper_wick or 0) / (c.range or 1)
-        lower_wick_ratio = (c.lower_wick or 0) / (c.range or 1)
-
-        if c.close > c.open:  # Bullish bar
-            if lower_wick_ratio < 0.1:  # No lower wick
-                score += 30.0  # Strong buying from lows
-            elif lower_wick_ratio < 0.3:
-                score += 20.0
-            elif upper_wick_ratio > 0.5:  # Large upper wick
-                score += 5.0  # Rejection at highs
-            else:
-                score += 15.0
-        elif c.close < c.open:  # Bearish bar
-            if upper_wick_ratio < 0.1:  # No upper wick
-                score += 30.0  # Strong selling from highs
-            elif upper_wick_ratio < 0.3:
-                score += 20.0
-            elif lower_wick_ratio > 0.5:  # Large lower wick
-                score += 5.0  # Rejection at lows
-            else:
-                score += 15.0
-        else:  # Doji
-            score += 10.0
-
-        # 3. Close location (30 points)
-        close_location = (c.close - c.low) / (c.range or 1)
-        if close_location > 0.9 or close_location < 0.1:
-            score += 30.0  # Closed at extreme
-        elif close_location > 0.7 or close_location < 0.3:
-            score += 20.0  # Closed near extreme
+        bf = getattr(c, 'body_frac', 0.0) or 0.0
+        if bf > 0.7: score += 40.0
+        elif bf > 0.5: score += 30.0
+        elif bf > 0.3: score += 20.0
+        else: score += 10.0
+        upper_wick_ratio = (getattr(c, 'upper_wick', 0.0) or 0.0) / (getattr(c, 'range', 0.0) or 1.0)
+        lower_wick_ratio = (getattr(c, 'lower_wick', 0.0) or 0.0) / (getattr(c, 'range', 0.0) or 1.0)
+        if c.close > c.open:
+            if lower_wick_ratio < 0.1: score += 30.0
+            elif lower_wick_ratio < 0.3: score += 20.0
+            elif upper_wick_ratio > 0.5: score += 5.0
+            else: score += 15.0
+        elif c.close < c.open:
+            if upper_wick_ratio < 0.1: score += 30.0
+            elif upper_wick_ratio < 0.3: score += 20.0
+            elif lower_wick_ratio > 0.5: score += 5.0
+            else: score += 15.0
         else:
-            score += 10.0  # Closed mid-range
-
+            score += 10.0
+        close_location = (c.close - c.low) / (getattr(c, 'range', 0.0) or 1.0)
+        if close_location > 0.9 or close_location < 0.1: score += 30.0
+        elif close_location > 0.7 or close_location < 0.3: score += 20.0
+        else: score += 10.0
         return min(100.0, score)
 
-    def _calculate_volume_quality(self, c, prev_candles: List["Candle"] = None) -> float:
-        """
-        Score based on volume characteristics
-        """
-        score = 50.0  # Base score
-
-        # 1. Volume significance (Z-score)
-        if hasattr(c, 'vol_z'):
-            if abs(c.vol_z_session) > 2.0:
-                score += 25.0  # Significant volume
-            elif abs(c.vol_z_session) > 1.0:
-                score += 15.0  # Above average
-            elif abs(c.vol_z_session) < 0.5:
-                score -= 10.0  # Below average
-
-        # 2. Volume consistency
-        if prev_candles and len(prev_candles) >= 3:
-            recent_vols = [pc.volume for pc in prev_candles[-3:]]
-            avg_recent = sum(recent_vols) / len(recent_vols)
-
-            # Consistent volume is more reliable
-            if c.volume > avg_recent * 0.8 and c.volume < avg_recent * 1.2:
-                score += 15.0  # Consistent
-            elif c.volume > avg_recent * 2:
-                score += 10.0  # Spike (can be good or bad)
-            elif c.volume < avg_recent * 0.5:
-                score -= 15.0  # Unusually low
-
-        # 3. Relative volume (if in session)
-        if hasattr(c, 'vol_mean_session') and c.vol_mean_session > 0:
-            relative_vol = c.volume / c.vol_mean_session
-            if relative_vol > 1.5:
-                score += 10.0  # Above session average
-
-        return max(0, min(100, score))
-
-    def _calculate_market_structure_score(self, c, prev_candles: List["Candle"] = None) -> float:
-        """
-        Score based on market structure context
-        """
-        if not prev_candles or len(prev_candles) < 8:
-            return 50.0  # Neutral without context
-
+    def _calculate_volume_quality(self, c: Candle, prev_candles: Optional[List[Candle]] = None) -> float:
         score = 50.0
+        vz = getattr(c, 'vol_z_session', getattr(c, 'vol_z', 0.0))
+        if abs(vz) > 2.0: score += 25.0
+        elif abs(vz) > 1.0: score += 15.0
+        elif abs(vz) < 0.5: score -= 10.0
 
-        # 1. Trend alignment (30 points)
-        trend = self._identify_trend(prev_candles[-8:] if len(prev_candles) >= 8 else prev_candles)
+        if prev_candles and len(prev_candles) >= 3:
+            recent_vols = [pc.volume or 0 for pc in prev_candles[-3:]]
+            avg_recent = sum(recent_vols) / len(recent_vols)
+            if (c.volume or 0) > avg_recent * 0.8 and (c.volume or 0) < avg_recent * 1.2:
+                score += 15.0
+            elif (c.volume or 0) > avg_recent * 2:
+                score += 10.0
+            elif (c.volume or 0) < avg_recent * 0.5:
+                score -= 15.0
 
-        if trend == 'up' and c.close > c.open:
-            score += 30.0  # Delta aligned with trend
-        elif trend == 'down' and c.close < c.open:
-            score += 30.0  # Delta aligned with trend
-        elif trend == 'range':
-            score += 15.0  # Range-bound (moderate confidence)
-        else:
-            score -= 10.0  # Counter-trend
-
-        # 2. Support/Resistance context (20 points)
-        levels = self._identify_key_levels(prev_candles)
-        at_support = abs(c.low - levels['support']) < c.atr * 0.3
-        at_resistance = abs(c.high - levels['resistance']) < c.atr * 0.3
-
-        if at_support or at_resistance:
-            score += 20.0  # At key level (reactions expected)
-
-        return min(100, score)
-
-    def _calculate_session_score(self, c) -> float:
-        """
-        Score based on time and session factors
-        """
-        score = 50.0  # Base
-
-        # 1. RTH vs ETH
-        if hasattr(c, 'in_rth') and c.in_rth:
-            score += 20.0  # RTH more reliable
-
-        # 2. Time from session open 15min candles ONLY
-        if hasattr(c, 'session_index'):
-            if c.session_index < 3:
-                score -= 10.0  # Early session less reliable
-            elif 3 <= c.session_index < 12:
-                score += 15.0  # Mid-session most reliable
-            elif 12 <= c.session_index < 18:
-                score += 5.0
-            elif c.session_index >= 18:
-                score += 10.0  # Late session positioning
-
-        # 3. Day of week (optional)
-        if hasattr(c, 'timestamp'):
-            dow = c.timestamp.weekday()
-            if dow in [1, 2, 3]:  # Tue, Wed, Thu
-                score += 5.0  # Most liquid days
-            elif dow == 4:  # Friday
-                score -= 5.0  # Friday positioning
-            elif dow == 0:  # Monday
-                score -= 10.0  # Monday uncertainty
+        vm = getattr(c, 'vol_mean_session', 0.0)
+        if vm > 0:
+            relative_vol = (c.volume or 0.0) / vm
+            if relative_vol > 1.5:
+                score += 10.0
 
         return max(0, min(100, score))
 
-    def _identify_trend(self, candles: List["Candle"]) -> str:
-        """Simple trend identification"""
+    def _identify_trend(self, candles: List[Candle]) -> str:
         if len(candles) < 3:
             return 'unknown'
-
         closes = [c.close for c in candles]
         slope = self._linreg_slope(closes)
-        avg_range = sum(c.range for c in candles) / len(candles)
+        avg_range = sum((getattr(c, 'range', c.high - c.low)) for c in candles) / len(candles)
+        normalized_slope = slope / (avg_range or 1.0)
+        if normalized_slope > 0.02: return 'up'
+        elif normalized_slope < -0.02: return 'down'
+        else: return 'range'
 
-        # Normalize slope by average range
-        normalized_slope = slope / (avg_range or 1)
-
-        if normalized_slope > 0.02:
-            return 'up'
-        elif normalized_slope < -0.02:
-            return 'down'
-        else:
-            return 'range'
-
-    def get_trend_slope(self, candles: List["Candle"]) -> float:
-        """Simple trend identification"""
+    def get_trend_slope(self, candles: List[Candle]) -> float:
         if len(candles) < 2:
-            return 0
-
+            return 0.0
         closes = [c.close for c in candles]
-        midpoints = [(c.high + c.low) / 2 for c in candles]
         slope = self._linreg_slope(closes)
-        avg_range = sum(c.range for c in candles) / len(candles)
+        avg_range = sum((getattr(c, 'range', c.high - c.low)) for c in candles) / len(candles)
+        return slope / (avg_range or 1.0)
 
-        # Normalize slope by average range
-        normalized_slope = slope / (avg_range or 1)
-
-        return normalized_slope
-
-    def _identify_key_levels(self, candles: List["Candle"]) -> dict:
-        """Identify basic support and resistance"""
+    def _identify_key_levels(self, candles: List[Candle]) -> dict:
         if not candles:
-            return {'support': 0, 'resistance': 0}
-
+            return {'support': 0.0, 'resistance': 0.0}
         highs = [c.high for c in candles]
         lows = [c.low for c in candles]
-
-        # Simple approach: recent swing highs/lows
         resistance = max(highs[-8:]) if len(highs) >= 8 else max(highs)
         support = min(lows[-8:]) if len(lows) >= 8 else min(lows)
-
         return {'support': support, 'resistance': resistance}
 
-    def calculate_delta_confidence(self, c, prev_candles: List["Candle"] = None) -> float:
-        """
-        Calculate confidence score for delta estimation (0-100)
-        Higher score = more reliable delta reading
-        """
-        confidence_components = []
-        weights = {}
+    def _calculate_market_structure_score(self, c: Candle, prev_candles: Optional[List[Candle]] = None) -> float:
+        if not prev_candles or len(prev_candles) < 8:
+            return 50.0
+        score = 50.0
+        trend = self._identify_trend(prev_candles[-8:])
+        levels = self._identify_key_levels(prev_candles)
+        atr = getattr(c, 'atr', None) or self._calculate_simple_atr(prev_candles)
+        at_support = bool(atr) and abs(c.low - levels['support']) < atr * 0.3
+        at_resistance = bool(atr) and abs(c.high - levels['resistance']) < atr * 0.3
 
-        # 1. DELTA AGREEMENT (30% weight)
+        if trend == 'up' and c.close > c.open: score += 30.0
+        elif trend == 'down' and c.close < c.open: score += 30.0
+        elif trend == 'range': score += 15.0
+        else: score -= 10.0
+
+        if at_support: score += 20.0
+        if at_resistance: score += 20.0
+        return min(100.0, score)
+
+    def _calculate_session_score(self, c: Candle) -> float:
+        score = 50.0
+        if getattr(c, 'in_rth', False):
+            score += 20.0
+        if hasattr(c, 'session_index'):
+            if c.session_index < 3: score -= 10.0
+            elif 3 <= c.session_index < 12: score += 15.0
+            elif 12 <= c.session_index < 18: score += 5.0
+            elif c.session_index >= 18: score += 10.0
+        if hasattr(c, 'timestamp'):
+            dow = c.timestamp.weekday()
+            if dow in [1, 2, 3]: score += 5.0
+            elif dow == 4: score -= 5.0
+            elif dow == 0: score -= 10.0
+        return max(0.0, min(100.0, score))
+
+    def calculate_delta_confidence(self, c: Candle, prev_candles: Optional[List[Candle]] = None) -> float:
         agreement_score = self._calculate_delta_agreement(c)
-        confidence_components.append(agreement_score)
-        weights['agreement'] = 0.30
-
-        # 2. PRICE ACTION CLARITY (25% weight)
         clarity_score = self._calculate_price_action_clarity(c)
-        confidence_components.append(clarity_score)
-        weights['clarity'] = 0.25
-
-        # 3. VOLUME QUALITY (20% weight)
         volume_score = self._calculate_volume_quality(c, prev_candles)
-        confidence_components.append(volume_score)
-        weights['volume'] = 0.20
-
-        # 4. MARKET STRUCTURE (15% weight)
         structure_score = self._calculate_market_structure_score(c, prev_candles)
-        confidence_components.append(structure_score)
-        weights['structure'] = 0.15
-
-        # 5. TIME/SESSION FACTORS (10% weight)
         session_score = self._calculate_session_score(c)
-        confidence_components.append(session_score)
-        weights['session'] = 0.10
 
-        # Weighted average
+        weights = {'agreement': 0.30, 'clarity': 0.25, 'volume': 0.20, 'structure': 0.15, 'session': 0.10}
+        scores = [agreement_score, clarity_score, volume_score, structure_score, session_score]
+        keys = list(weights.keys())
         total_weight = sum(weights.values())
-        weighted_score = sum(score * weights[key] / total_weight
-                             for score, key in zip(confidence_components, weights.keys()))
+        weighted = sum(s * weights[k] / total_weight for s, k in zip(scores, keys))
 
-        # Store component scores for debugging
-        c.delta_confidence_components = {
+        setattr(c, "delta_confidence_components", {
             'agreement': agreement_score,
             'clarity': clarity_score,
             'volume': volume_score,
             'structure': structure_score,
             'session': session_score,
-            'total': weighted_score
-        }
+            'total': weighted,
+        })
+        return weighted
 
-        return weighted_score
-    def analyze_order_flow_pattern(self,
-                                   candles: List["Candle"],
-                                   is_simulated: bool = False,
-                                   ensure_enriched: str = "session",
-                                   delta_type: str = "composite",
-                                   min_confidence: float = 50.0) -> OrderFlowAnalysisResult:
-        """
-        Comprehensive order flow pattern analysis with confidence scoring.
+    # -------- momentum / volume profile / imbalance --------
+    def calculate_momentum_score(self, candles: List[Candle]) -> float:
+        """Smooth momentum in [-1,1] using tanh scaling."""
+        if len(candles) < 3:
+            return 0.0
+        recent = candles[-self.cfg.momentum_recent:]
+        if len(recent) < 2:
+            return 0.0
+        price_changes = [(recent[i].close - recent[i-1].close) / max(recent[i-1].close, 1e-12)
+                         for i in range(1, len(recent))]
+        vol_changes = [(recent[i].volume - recent[i-1].volume) / max(recent[i-1].volume, 1)
+                       for i in range(1, len(recent))]
+        avg_price_change = sum(price_changes) / len(price_changes)
+        avg_vol_change = sum(vol_changes) / len(vol_changes)
+        raw = avg_price_change * (1 + avg_vol_change) * 10.0
+        return float(math.tanh(raw))
 
-        Args:
-            candles: List of candles to analyze
-            ensure_enriched: "none", "session", or "all" - controls enrichment strategy
-            delta_type: "proxy", "vwap", or "composite" - which delta calculation to use
-            min_confidence: Minimum confidence threshold for signals (0-100)
+    def _calculate_momentum_acceleration(self, candles: List[Candle]) -> float:
+        if len(candles) < (self.cfg.momentum_recent + self.cfg.momentum_earlier):
+            return 0.0
+        recent = self.calculate_momentum_score(candles[-self.cfg.momentum_recent:])
+        earlier = self.calculate_momentum_score(candles[-(self.cfg.momentum_recent + self.cfg.momentum_earlier):-self.cfg.momentum_recent])
+        return recent - earlier
 
-        Returns:
-            OrderFlowAnalysisResult with pattern, psychology, signal, and confidence metrics
-        """
+    def _calculate_delta_trend(self, candles: List[Candle]) -> float:
+        if len(candles) < 3:
+            return 0.0
+        deltas = []
+        for c in candles:
+            delta = getattr(c, 'composite_delta', None)
+            if delta is None:
+                delta = getattr(c, 'delta_proxy', 0.0)
+            deltas.append(delta)
+        return self._linreg_slope(deltas)
 
-        # ============== VALIDATION ==============
+    def _analyze_volume_profile(self, candles: List[Candle]) -> Dict[str, Any]:
+        look = self.cfg.volume_profile_lookback
+        if len(candles) < look:
+            return {'type': 'insufficient_data'}
+        recent = candles[-look:]
+        total_volume = sum((c.volume or 0) for c in recent)
+        if total_volume == 0:
+            return {'type': 'no_volume'}
+        vwap = sum(c.close * (c.volume or 0) for c in recent) / total_volume
+        above_vwap_vol = sum(c.volume or 0 for c in recent if c.close > vwap)
+        below_vwap_vol = sum(c.volume or 0 for c in recent if c.close < vwap)
+        ratio = above_vwap_vol / (below_vwap_vol or 1.0)
+        if ratio > 1.5:
+            return {'type': 'bullish', 'ratio': ratio, 'vwap': vwap}
+        elif ratio < 0.67:
+            return {'type': 'bearish', 'ratio': ratio, 'vwap': vwap}
+        else:
+            return {'type': 'balanced', 'ratio': ratio, 'vwap': vwap}
+
+    def _detect_order_flow_imbalance(self, candles: List[Candle], delta_field: str) -> Optional[Dict[str, Any]]:
+        if len(candles) < 3:
+            return None
+        recent = candles[-3:]
+        deltas = [getattr(c, delta_field, 0.0) for c in recent]
+        volumes = [c.volume or 0 for c in recent]
+        total_volume = sum(volumes)
+        if total_volume <= 0:
+            return None
+        total_delta = sum(deltas)
+        imbalance_ratio = abs(total_delta) / total_volume
+        if imbalance_ratio > 0.7:
+            t = 'extreme'
+        elif imbalance_ratio > 0.4:
+            t = 'moderate'
+        else:
+            t = 'balanced'
+        direction = 'buy' if total_delta > 0 else 'sell' if total_delta < 0 else 'neutral'
+        return {'type': t, 'direction': direction, 'ratio': imbalance_ratio}
+
+    # -------- main analysis --------
+    def _is_enriched(self, c: Candle) -> bool:
+        have_geom = (getattr(c, "range", None) is not None) and (getattr(c, "delta_proxy", None) is not None)
+        have_cum = (getattr(c, "cum_delta_session", None) is not None) or (getattr(c, "cum_delta", None) is not None)
+        have_volz = (getattr(c, "vol_z_session", None) is not None) or (getattr(c, "vol_z", None) is not None)
+        return have_geom and have_cum and have_volz
+
+    def _ensure_delta_calculations(self, candles: List[Candle], delta_type: str) -> None:
+        span = max(self.cfg.confidence_lookback, self.cfg.divergence_lookback, self.cfg.volume_profile_lookback, 20)
+        for c in candles[-span:]:
+            self._enrich_delta_calculations(c)
+
+    def _get_delta_field(self, delta_type: str) -> str:
+        if delta_type == 'vwap': return 'vwap_delta'
+        if delta_type == 'proxy': return 'delta_proxy'
+        return 'composite_delta'
+
+    def analyze_order_flow_pattern(
+        self,
+        candles: List[Candle],
+        is_simulated: bool = False,
+        ensure_enriched: str = "session",
+        delta_type: str = "composite",
+        min_confidence: float = 50.0
+    ) -> OrderFlowAnalysisResult:
+
         if not candles or len(candles) < 3:
             return self._insufficient_data_result()
 
-        # Validate required fields
+        # sanity on last 3 bars
         for c in candles[-3:]:
-            if not all(hasattr(c, attr) for attr in ['open', 'high', 'low', 'close', 'volume']):
-                return self._insufficient_data_result()
+            for attr in ('open', 'high', 'low', 'close', 'volume'):
+                if not hasattr(c, attr):
+                    return self._insufficient_data_result()
 
-        # ============== ENRICHMENT ==============
+        # enrichment
         try:
             if is_simulated:
-                # Determine enrichment strategy
                 if ensure_enriched == "all":
                     self.enrich_all_sessions(candles)
                 elif ensure_enriched == "session":
                     if not self._is_enriched(candles[-1]):
                         self._enrich_last_session(candles)
-                # else "none" - assume caller already enriched
-
-                # Ensure delta calculations are complete
+                # else assume already enriched
                 self._ensure_delta_calculations(candles, delta_type)
-
-        except Exception as e:
-            print(f"Enrichment error: {e}")
+        except Exception:
             return self._insufficient_data_result()
 
-        # ============== CONFIDENCE SCORING ==============
-        # Calculate confidence scores for recent candles
-        lookback_for_confidence = min(6, len(candles))
+        # confidence scoring
+        lookback_for_confidence = min(self.cfg.confidence_lookback, len(candles))
         for i in range(len(candles) - lookback_for_confidence, len(candles)):
             if i > 0:
                 prev = candles[:i]
-                confidence = self.calculate_delta_confidence(candles[i], prev)
-                candles[i].delta_confidence = confidence
+                setattr(candles[i], "delta_confidence", self.calculate_delta_confidence(candles[i], prev))
 
-        # Average confidence of last 3 candles
         recent = candles[-3:]
-        avg_confidence = sum(getattr(c, 'delta_confidence', 50) for c in recent) / 3
-
-        # If confidence is too low, return weak signal
+        avg_confidence = sum(getattr(c, 'delta_confidence', 50.0) for c in recent) / 3.0
         if avg_confidence < min_confidence:
             return self._low_confidence_result(avg_confidence)
 
-        # ============== MOMENTUM CALCULATION ==============
+        # momentum
         momentum_score = self.calculate_momentum_score(candles)
-        candles[-1].momentum_score = momentum_score
+        setattr(candles[-1], "momentum_score", momentum_score)
 
-        # ============== DELTA ANALYSIS ==============
-        # Select delta field based on delta_type
+        # deltas
         delta_field = self._get_delta_field(delta_type)
-
-        # Calculate recent delta metrics
-        cumdelta_recent = sum(getattr(c, delta_field, 0) for c in recent)
-        avg_bp_recent = sum(getattr(c, 'buying_pressure', 0.5) for c in recent) / 3.0
-
-        # Weighted delta by confidence
         weighted_delta_recent = sum(
-            getattr(c, delta_field, 0) * getattr(c, 'delta_confidence', 50) / 100
+            getattr(c, delta_field, 0.0) * getattr(c, 'delta_confidence', 50.0) / 100.0
             for c in recent
         )
+        avg_bp_recent = sum(getattr(c, 'buying_pressure', 0.5) for c in recent) / 3.0
 
-        # Get session cumulative delta if available
-        session_cumdelta = getattr(candles[-1], 'cum_delta_session', None) or \
-                           getattr(candles[-1], 'cum_delta', 0)
-
-        # ============== PATTERN DETECTION ==============
+        # detectors
         micro = self.detect_microstructure_from_fields(candles)
         absorp = self.detect_absorption_from_fields(candles)
         diver = self.calculate_delta_divergence_from_fields(candles)
-
-        # Additional advanced patterns
         volume_profile = self._analyze_volume_profile(candles)
         order_flow_imbalance = self._detect_order_flow_imbalance(candles, delta_field)
 
-        # Store detector outputs on last candle
+        # attach to last
         last = candles[-1]
-        last.micro_pattern = micro.get('pattern')
-        last.micro_confidence = micro.get('confidence', 0)
-        last.absorption_type = absorp.get('type')
-        last.absorption_strength = absorp.get('strength', 0)
-        last.divergence_type = diver.get('type')
-        last.divergence_strength = diver.get('strength', 0)
-        last.volume_profile = volume_profile
-        last.order_flow_imbalance = order_flow_imbalance
+        setattr(last, "micro_pattern", micro.get('pattern'))
+        setattr(last, "micro_confidence", micro.get('confidence', 0))
+        setattr(last, "absorption_type", absorp.get('type'))
+        setattr(last, "absorption_strength", absorp.get('strength', 0))
+        setattr(last, "divergence_type", diver.get('type'))
+        setattr(last, "divergence_strength", diver.get('strength', 0))
+        setattr(last, "volume_profile", volume_profile)
+        setattr(last, "order_flow_imbalance", order_flow_imbalance)
 
-        # Extract values for result
         micro_confidence = micro.get('confidence', 0)
         absorption_type = absorp.get('type', 'none')
         absorption_strength = absorp.get('strength', 0)
         divergence_type = diver.get('type', 'none')
         divergence_strength = diver.get('strength', 0)
 
-        # ============== DECISION LOGIC WITH MOMENTUM ==============
-
-        # 1. MICROSTRUCTURE PATTERNS (Highest Priority)
+        # Decision tree
+        # 1) Microstructure
         if micro_confidence >= 80 and micro.get('pattern') != 'none':
             is_bullish = 'bull' in micro.get('pattern', '')
-
-            # Check momentum alignment
-            momentum_confirms = (is_bullish and momentum_score > 0.2) or \
-                                (not is_bullish and momentum_score < -0.2)
+            momentum_confirms = (is_bullish and momentum_score > 0.2) or (not is_bullish and momentum_score < -0.2)
             momentum_neutral = abs(momentum_score) < 0.1
-            momentum_contradicts = (is_bullish and momentum_score < -0.2) or \
-                                   (not is_bullish and momentum_score > 0.2)
+            momentum_contradicts = (is_bullish and momentum_score < -0.2) or (not is_bullish and momentum_score > 0.2)
 
-            # Determine strength based on momentum and confidence
             if momentum_confirms and avg_confidence >= 70:
                 strength = OrderFlowStrength.STRONG
                 signal = OrderFlowSignal.CONTINUATION_BULLISH if is_bullish else OrderFlowSignal.CONTINUATION_BEARISH
@@ -1172,7 +1095,6 @@ class OrderFlowAnalyzer:
                 signal = OrderFlowSignal.CONTINUATION_BULLISH if is_bullish else OrderFlowSignal.CONTINUATION_BEARISH
             elif momentum_contradicts:
                 strength = OrderFlowStrength.WEAK
-                # Potential reversal if strong contradiction
                 if abs(momentum_score) > 0.5:
                     signal = OrderFlowSignal.REVERSAL_BEARISH if is_bullish else OrderFlowSignal.REVERSAL_BULLISH
                 else:
@@ -1198,29 +1120,23 @@ class OrderFlowAnalyzer:
                 order_flow_imbalance=order_flow_imbalance
             )
 
-        # 2. ABSORPTION PATTERNS
+        # 2) Absorption
         if absorption_type in ('buying_absorption', 'selling_absorption') and absorption_strength >= 60:
             is_buying = absorption_type == 'buying_absorption'
-
-            # Absorption with opposing momentum = strong reversal signal
-            momentum_opposes = (is_buying and momentum_score < -0.3) or \
-                               (not is_buying and momentum_score > 0.3)
+            momentum_opposes = (is_buying and momentum_score < -0.3) or (not is_buying and momentum_score > 0.3)
 
             if momentum_opposes and avg_confidence >= 65:
-                # Strong reversal signal
                 signal = OrderFlowSignal.REVERSAL_BULLISH if is_buying else OrderFlowSignal.REVERSAL_BEARISH
                 strength = OrderFlowStrength.STRONG
                 psychology = OrderFlowPsychology.ABSORPTION_BUYERS if is_buying else OrderFlowPsychology.ABSORPTION_SELLERS
             else:
-                # Normal absorption
                 signal = OrderFlowSignal.ABSORPTION_BULLISH if is_buying else OrderFlowSignal.ABSORPTION_BEARISH
                 strength = self._determine_absorption_strength(absorption_strength, momentum_score, avg_confidence)
                 psychology = OrderFlowPsychology.ABSORPTION_BUYERS if is_buying else OrderFlowPsychology.ABSORPTION_SELLERS
 
-            # Check for failed absorption
             if order_flow_imbalance and order_flow_imbalance['type'] == 'extreme':
                 if (is_buying and order_flow_imbalance['direction'] == 'sell') or \
-                        (not is_buying and order_flow_imbalance['direction'] == 'buy'):
+                   ((not is_buying) and order_flow_imbalance['direction'] == 'buy'):
                     strength = OrderFlowStrength.WEAK
                     signal = OrderFlowSignal.RANGE_BOUND
 
@@ -1241,19 +1157,14 @@ class OrderFlowAnalyzer:
                 order_flow_imbalance=order_flow_imbalance
             )
 
-        # 3. DIVERGENCE PATTERNS
+        # 3) Divergence
         if divergence_type in ('bullish_divergence', 'bearish_divergence') and divergence_strength >= 50:
             is_bullish = divergence_type == 'bullish_divergence'
-
-            # Check if momentum is starting to turn
-            momentum_turning = (is_bullish and momentum_score > -0.1) or \
-                               (not is_bullish and momentum_score < 0.1)
-
+            momentum_turning = (is_bullish and momentum_score > -0.1) or ((not is_bullish) and momentum_score < 0.1)
             if momentum_turning and avg_confidence >= 65:
                 signal = OrderFlowSignal.REVERSAL_BULLISH if is_bullish else OrderFlowSignal.REVERSAL_BEARISH
                 strength = OrderFlowStrength.STRONG if divergence_strength >= 70 else OrderFlowStrength.MODERATE
             else:
-                # Early divergence warning
                 signal = OrderFlowSignal.BIAS_BULLISH if is_bullish else OrderFlowSignal.BIAS_BEARISH
                 strength = OrderFlowStrength.MODERATE if divergence_strength >= 60 else OrderFlowStrength.WEAK
 
@@ -1274,19 +1185,14 @@ class OrderFlowAnalyzer:
                 order_flow_imbalance=order_flow_imbalance
             )
 
-        # 4. MOMENTUM-DOMINANT SIGNALS
+        # 4) Momentum-dominant
         if abs(momentum_score) > 0.5 and avg_confidence >= 60:
             is_bullish = momentum_score > 0
-
-            # Check delta alignment
-            delta_aligned = (is_bullish and weighted_delta_recent > 0) or \
-                            (not is_bullish and weighted_delta_recent < 0)
-
+            delta_aligned = (is_bullish and weighted_delta_recent > 0) or ((not is_bullish) and weighted_delta_recent < 0)
             if delta_aligned:
                 signal = OrderFlowSignal.CONTINUATION_BULLISH if is_bullish else OrderFlowSignal.CONTINUATION_BEARISH
                 strength = OrderFlowStrength.STRONG
             else:
-                # Momentum without delta support
                 signal = OrderFlowSignal.BIAS_BULLISH if is_bullish else OrderFlowSignal.BIAS_BEARISH
                 strength = OrderFlowStrength.MODERATE
 
@@ -1307,10 +1213,9 @@ class OrderFlowAnalyzer:
                 order_flow_imbalance=order_flow_imbalance
             )
 
-        # 5. DELTA-BASED REGIME (Fallback)
+        # 5) Delta regime (fallback)
         if weighted_delta_recent > 0 and avg_bp_recent > self.cfg.buying_pressure_bull:
             strength = OrderFlowStrength.MODERATE if avg_confidence >= 60 else OrderFlowStrength.WEAK
-
             return OrderFlowAnalysisResult.from_enums(
                 pattern=OrderFlowPattern.POSITIVE_DELTA,
                 psychology=OrderFlowPsychology.BUYERS_CONTROL,
@@ -1327,10 +1232,8 @@ class OrderFlowAnalyzer:
                 volume_profile=volume_profile,
                 order_flow_imbalance=order_flow_imbalance
             )
-
         elif weighted_delta_recent < 0 and avg_bp_recent < self.cfg.buying_pressure_bear:
             strength = OrderFlowStrength.MODERATE if avg_confidence >= 60 else OrderFlowStrength.WEAK
-
             return OrderFlowAnalysisResult.from_enums(
                 pattern=OrderFlowPattern.NEGATIVE_DELTA,
                 psychology=OrderFlowPsychology.SELLERS_CONTROL,
@@ -1348,13 +1251,12 @@ class OrderFlowAnalyzer:
                 order_flow_imbalance=order_flow_imbalance
             )
 
-        # 6. NEUTRAL/RANGE-BOUND
+        # 6) Neutral
         else:
-            # Check for range characteristics
             if volume_profile and volume_profile.get('type') == 'balanced':
                 signal = OrderFlowSignal.RANGE_BOUND
                 psychology = OrderFlowPsychology.BALANCED
-            elif abs(momentum_score) < 0.1 and abs(weighted_delta_recent) < candles[-1].volume * 0.1:
+            elif abs(momentum_score) < 0.1 and abs(weighted_delta_recent) < (candles[-1].volume or 0) * 0.1:
                 signal = OrderFlowSignal.RANGE_BOUND
                 psychology = OrderFlowPsychology.INDECISION
             else:
@@ -1378,10 +1280,8 @@ class OrderFlowAnalyzer:
                 order_flow_imbalance=order_flow_imbalance
             )
 
-    # ============== HELPER METHODS ==============
-
+    # -------- helpers for analysis --------
     def _insufficient_data_result(self) -> OrderFlowAnalysisResult:
-        """Return standard insufficient data result"""
         return OrderFlowAnalysisResult.from_enums(
             pattern=OrderFlowPattern.INVALID,
             psychology=OrderFlowPsychology.INSUFFICIENT_DATA,
@@ -1396,7 +1296,6 @@ class OrderFlowAnalyzer:
         )
 
     def _low_confidence_result(self, confidence: float) -> OrderFlowAnalysisResult:
-        """Return result for low confidence scenarios"""
         return OrderFlowAnalysisResult.from_enums(
             pattern=OrderFlowPattern.NEUTRAL,
             psychology=OrderFlowPsychology.INDECISION,
@@ -1410,274 +1309,37 @@ class OrderFlowAnalyzer:
             divergence_strength=0
         )
 
-    def _ensure_delta_calculations(self, candles: List["Candle"], delta_type: str) -> None:
-        """Ensure all delta variants are calculated"""
-        for c in candles[-20:]:  # Only recent candles for efficiency
-            self._enrich_delta_calculations(c)
-
-    def _get_delta_field(self, delta_type: str) -> str:
-        """Get the appropriate delta field name"""
-        if delta_type == 'vwap':
-            return 'vwap_delta'
-        elif delta_type == 'proxy':
-            return 'delta_proxy'
-        else:  # composite
-            return 'composite_delta'
-
-    def _determine_absorption_strength(self, absorption_strength: int,
-                                       momentum_score: float,
-                                       confidence: float) -> OrderFlowStrength:
-        """Determine absorption pattern strength"""
-        # Base score from absorption strength
+    def _determine_absorption_strength(self, absorption_strength: int, momentum_score: float, confidence: float) -> OrderFlowStrength:
         score = absorption_strength
+        if abs(momentum_score) > 0.3: score += 20
+        if confidence >= 70: score += 10
+        if score >= 80: return OrderFlowStrength.STRONG
+        elif score >= 60: return OrderFlowStrength.MODERATE
+        else: return OrderFlowStrength.WEAK
 
-        # Boost for opposing momentum (reversal setup)
-        if abs(momentum_score) > 0.3:
-            score += 20
-
-        # Boost for high confidence
-        if confidence >= 70:
-            score += 10
-
-        if score >= 80:
-            return OrderFlowStrength.STRONG
-        elif score >= 60:
-            return OrderFlowStrength.MODERATE
-        else:
-            return OrderFlowStrength.WEAK
-
-    def _adjust_strength_by_confidence(self, base_strength: OrderFlowStrength,
-                                       confidence: float) -> OrderFlowStrength:
-        """Adjust signal strength based on confidence score"""
-        if confidence >= 75:
-            return base_strength  # No adjustment needed
+    def _adjust_strength_by_confidence(self, base_strength: OrderFlowStrength, confidence: float) -> OrderFlowStrength:
+        if confidence >= 75: return base_strength
         elif confidence >= 60:
-            # Possible downgrade
-            if base_strength == OrderFlowStrength.STRONG:
-                return OrderFlowStrength.MODERATE
+            if base_strength == OrderFlowStrength.STRONG: return OrderFlowStrength.MODERATE
             return base_strength
         else:
-            # Downgrade all signals
-            if base_strength == OrderFlowStrength.STRONG:
-                return OrderFlowStrength.MODERATE
-            elif base_strength == OrderFlowStrength.MODERATE:
-                return OrderFlowStrength.WEAK
+            if base_strength == OrderFlowStrength.STRONG: return OrderFlowStrength.MODERATE
+            elif base_strength == OrderFlowStrength.MODERATE: return OrderFlowStrength.WEAK
             return OrderFlowStrength.WEAK
 
-    def _analyze_volume_profile(self, candles: List["Candle"]) -> Dict:
-        """Analyze volume distribution pattern"""
-        if len(candles) < 10:
-            return {'type': 'insufficient_data'}
-
-        recent = candles[-10:]
-        total_volume = sum(c.volume or 0 for c in recent)
-
-        if total_volume == 0:
-            return {'type': 'no_volume'}
-
-        # Calculate volume-weighted average price
-        vwap = sum(c.close * (c.volume or 0) for c in recent) / total_volume
-
-        # Analyze where volume occurred
-        above_vwap_vol = sum(c.volume or 0 for c in recent if c.close > vwap)
-        below_vwap_vol = sum(c.volume or 0 for c in recent if c.close < vwap)
-
-        ratio = above_vwap_vol / (below_vwap_vol or 1)
-
-        if ratio > 1.5:
-            return {'type': 'bullish', 'ratio': ratio, 'vwap': vwap}
-        elif ratio < 0.67:
-            return {'type': 'bearish', 'ratio': ratio, 'vwap': vwap}
-        else:
-            return {'type': 'balanced', 'ratio': ratio, 'vwap': vwap}
-
-    def _detect_order_flow_imbalance(self, candles: List["Candle"], delta_field: str) -> Dict:
-        """Detect significant order flow imbalances"""
-        if len(candles) < 3:
-            return None
-
-        recent = candles[-3:]
-        deltas = [getattr(c, delta_field, 0) for c in recent]
+    # -------- scoring & trade construction --------
+    def _is_volume_expanding(self, candles: List[Candle], window: int = 3) -> bool:
+        if len(candles) < window: return False
+        recent = candles[-window:]
         volumes = [c.volume or 0 for c in recent]
+        return self._linreg_slope(volumes) > 0
 
-        if sum(volumes) == 0:
-            return None
-
-        # Calculate imbalance
-        total_delta = sum(deltas)
-        total_volume = sum(volumes)
-        imbalance_ratio = abs(total_delta) / total_volume if total_volume > 0 else 0
-
-        if imbalance_ratio > 0.7:
-            return {
-                'type': 'extreme',
-                'direction': 'buy' if total_delta > 0 else 'sell',
-                'ratio': imbalance_ratio
-            }
-        elif imbalance_ratio > 0.4:
-            return {
-                'type': 'moderate',
-                'direction': 'buy' if total_delta > 0 else 'sell',
-                'ratio': imbalance_ratio
-            }
-        else:
-            return {
-                'type': 'balanced',
-                'direction': 'neutral',
-                'ratio': imbalance_ratio
-            }
-
-    def calculate_trade_score(self, candles: List["Candle"],
-                              analysis_result: Optional[OrderFlowAnalysisResult] = None) -> TradeScore:
-        """
-        Calculate comprehensive trade scores using existing analysis
-
-        Args:
-            candles: List of enriched candles
-            analysis_result: Optional pre-computed analysis result
-
-        Returns:
-            TradeScore with detailed scoring for long/short trades
-        """
-        # Run analysis if not provided
-        if analysis_result is None:
-            analysis_result = self.analyze_order_flow_pattern(candles, ensure_enriched="session")
-
-        # Initialize component scores
-        components = {}
-
-        # 1. Score Microstructure Pattern
-        micro_scores = self._score_microstructure_pattern(
-            analysis_result.pattern,
-            analysis_result.micro_confidence
-        )
-        components['microstructure'] = micro_scores
-
-        # 2. Score Absorption
-        absorption_scores = self._score_absorption_pattern(
-            analysis_result.absorption_type,
-            analysis_result.absorption_strength,
-            candles
-        )
-        components['absorption'] = absorption_scores
-
-        # 3. Score Divergence
-        divergence_scores = self._score_divergence_pattern(
-            analysis_result.divergence_type,
-            analysis_result.divergence_strength,
-            candles
-        )
-        components['divergence'] = divergence_scores
-
-        # 4. Score Momentum
-        momentum_scores = self._score_momentum_pattern(
-            analysis_result.momentum_score,
-            candles
-        )
-        components['momentum'] = momentum_scores
-
-        # 5. Score Delta Regime
-        delta_scores = self._score_delta_regime(candles)
-        components['delta_regime'] = delta_scores
-
-        # 6. Score Volume Profile
-        volume_scores = self._score_volume_profile_pattern(candles)
-        components['volume_profile'] = volume_scores
-
-        # 7. Score Market Structure
-        structure_scores = self._score_market_structure(candles)
-        components['market_structure'] = structure_scores
-
-        # Calculate weighted composite scores
-        weights = {
-            'microstructure': 0.25,
-            'absorption': 0.20,
-            'divergence': 0.15,
-            'momentum': 0.20,
-            'delta_regime': 0.10,
-            'volume_profile': 0.05,
-            'market_structure': 0.05
-        }
-
-        long_score = sum(components[key]['long'] * weights[key] for key in weights)
-        short_score = sum(components[key]['short'] * weights[key] for key in weights)
-
-        # Apply confluence bonus
-        confluence_mult = self._calculate_confluence_multiplier(components)
-        long_score *= confluence_mult['long']
-        short_score *= confluence_mult['short']
-
-        # Apply session and volatility adjustments
-        session_adj = self._calculate_session_adjustment(candles)
-        volatility_adj = self._calculate_volatility_adjustment(candles)
-
-        long_score *= session_adj * volatility_adj
-        short_score *= session_adj * volatility_adj
-
-        # Calculate confidence
-        confidence = self._calculate_trade_confidence(
-            analysis_result.delta_confidence,
-            long_score,
-            short_score,
-            components
-        )
-
-        # Determine signal strength and direction
-        net_score = long_score - short_score
-        signal_strength, primary_direction = self._determine_signal_strength(
-            long_score, short_score, confidence
-        )
-
-        # Calculate risk metrics
-        risk_metrics = self._calculate_risk_metrics_for_trade(candles, primary_direction)
-
-        # Determine position sizing
-        position_size = self._determine_position_size(confidence, signal_strength, risk_metrics)
-
-        # Generate entry/exit strategies
-        entry_strategy = self._generate_entry_strategy(
-            analysis_result, primary_direction, candles
-        )
-        stop_strategy = self._generate_stop_strategy(
-            primary_direction, candles, risk_metrics
-        )
-        target_strategy = self._generate_target_strategy(
-            primary_direction, candles, risk_metrics
-        )
-
-        # Determine entry quality
-        quality_score, entry_quality = self._assess_entry_quality(
-            signal_strength, confidence, risk_metrics['risk_reward']
-        )
-        sig_strength = SignalStrength.NO_SIGNAL
-        if signal_strength == "strong":
-            sig_strength = SignalStrength.STRONG
-        elif signal_strength == "weak":
-            sig_strength = SignalStrength.WEAK
-        elif signal_strength == "moderate":
-            sig_strength = SignalStrength.MODERATE
-
-        return TradeScore(
-            entry_quality_score=quality_score,
-            long_score=min(100, max(0, long_score)),
-            short_score=min(100, max(0, short_score)),
-            net_score=min(100, max(-100, net_score)),
-            confidence=confidence,
-            components=components,
-            signal_strength=sig_strength,
-            entry_quality=entry_quality,
-            risk_reward=risk_metrics['risk_reward'],
-            primary_direction=primary_direction,
-            position_size=position_size,
-            entry_strategy=entry_strategy,
-            stop_strategy=stop_strategy,
-            target_strategy=target_strategy
-        )
+    def _is_price_confirming(self, candles: List[Candle], direction: str) -> bool:
+        if len(candles) < 2: return False
+        return (candles[-1].close > candles[-2].close) if direction == 'bullish' else (candles[-1].close < candles[-2].close)
 
     def _score_microstructure_pattern(self, pattern: str, confidence: int) -> Dict[str, float]:
-        """Score microstructure patterns for long/short bias"""
         conf_factor = confidence / 100.0
-
         if 'microstructure_bullish' in pattern:
             return {'long': 85 * conf_factor, 'short': 10}
         elif 'microstructure_bearish' in pattern:
@@ -1685,269 +1347,220 @@ class OrderFlowAnalyzer:
         else:
             return {'long': 30, 'short': 30}
 
-    def _score_absorption_pattern(self, absorption_type: str, strength: int,
-                                  candles: List["Candle"]) -> Dict[str, float]:
-        """Score absorption patterns with volume context"""
+    def _score_absorption_pattern(self, absorption_type: str, strength: int, candles: List[Candle]) -> Dict[str, float]:
         strength_factor = strength / 100.0
-
         if absorption_type == 'buying_absorption':
-            # Check if volume is expanding
             vol_expanding = self._is_volume_expanding(candles)
-            base_score = 75 if vol_expanding else 65
-            return {'long': base_score * strength_factor, 'short': 15}
+            base = 75 if vol_expanding else 65
+            return {'long': base * strength_factor, 'short': 15}
         elif absorption_type == 'selling_absorption':
             vol_expanding = self._is_volume_expanding(candles)
-            base_score = 75 if vol_expanding else 65
-            return {'long': 15, 'short': base_score * strength_factor}
+            base = 75 if vol_expanding else 65
+            return {'long': 15, 'short': base * strength_factor}
         elif absorption_type == 'neutral_absorption':
             return {'long': 35 * strength_factor, 'short': 35 * strength_factor}
         else:
             return {'long': 25, 'short': 25}
 
-    def _score_divergence_pattern(self, divergence_type: str, strength: int,
-                                  candles: List["Candle"]) -> Dict[str, float]:
-        """Score divergence patterns with confirmation check"""
+    def _score_divergence_pattern(self, divergence_type: str, strength: int, candles: List[Candle]) -> Dict[str, float]:
         strength_factor = strength / 100.0
-
         if divergence_type == 'bullish_divergence':
-            # Check if price is starting to confirm
             confirming = self._is_price_confirming(candles, 'bullish')
-            base_score = 70 if confirming else 55
-            return {'long': base_score * strength_factor, 'short': 20}
+            base = 70 if confirming else 55
+            return {'long': base * strength_factor, 'short': 20}
         elif divergence_type == 'bearish_divergence':
             confirming = self._is_price_confirming(candles, 'bearish')
-            base_score = 70 if confirming else 55
-            return {'long': 20, 'short': base_score * strength_factor}
+            base = 70 if confirming else 55
+            return {'long': 20, 'short': base * strength_factor}
         else:
             return {'long': 30, 'short': 30}
 
-    def _score_momentum_pattern(self, momentum_score: float, candles: List["Candle"]) -> Dict[str, float]:
-        """Score based on momentum with acceleration check"""
-        abs_momentum = abs(momentum_score)
+    def _score_momentum_pattern(self, momentum_score: float, candles: List[Candle]) -> Dict[str, float]:
+        """
+        Momentum scoring aligned to tanh-scaled momentum in [-1, 1].
 
-        # Check momentum acceleration
-        acceleration = self._calculate_momentum_acceleration(candles)
+        - Neutral baseline: 40/40
+        - Strong momentum can push favored side up to ~95 and the other down to ~5
+        - Acceleration nudges scores in the same/opposite direction as momentum
+        """
+        # Neutral fallback
+        if momentum_score == 0.0:
+            return {'long': 40.0, 'short': 40.0}
 
-        if momentum_score > 0:
-            base = min(80, abs_momentum * 100)
-            if acceleration > 0:  # Accelerating
-                base *= 1.2
-            return {'long': min(95, base), 'short': max(5, 30 - base * 0.3)}
-        elif momentum_score < 0:
-            base = min(80, abs_momentum * 100)
-            if acceleration < 0:  # Accelerating
-                base *= 1.2
-            return {'long': max(5, 30 - base * 0.3), 'short': min(95, base)}
+        abs_m = min(1.0, max(0.0, abs(momentum_score)))  # 0..1
+        dir_sign = 1.0 if momentum_score > 0 else -1.0
+
+        # Acceleration in [-2, 2] (difference of two tanh-scaled momenta); squash a bit
+        accel = self._calculate_momentum_acceleration(candles)
+        accel_effect = math.tanh(accel)  # ~[-0.96, 0.96]
+
+        # Base mapping: push favored side from 40 -> up to 95; other side from 40 -> down to ~5
+        # (linear in |momentum|; gentle but decisive)
+        if dir_sign > 0:
+            long_score = 40.0 + 55.0 * abs_m  # 40..95
+            short_score = 40.0 - 35.0 * abs_m  # 40..5
         else:
-            return {'long': 40, 'short': 40}
+            long_score = 40.0 - 35.0 * abs_m  # 40..5
+            short_score = 40.0 + 55.0 * abs_m  # 40..95
 
-    def _score_delta_regime(self, candles: List["Candle"]) -> Dict[str, float]:
-        """Score based on cumulative delta regime"""
+        # Acceleration: if momentum is rising in the same direction, nudge favored side.
+        # Scale by |momentum| so tiny momentum doesn't overreact to accel.
+        # +/- up to ~6 points (0.12 * 50) at extremes.
+        accel_nudge = 6.0 * abs_m * (
+            1.0 if accel_effect * dir_sign > 0 else -1.0 if accel_effect * dir_sign < 0 else 0.0)
+        if dir_sign > 0:
+            long_score += accel_nudge
+            short_score -= accel_nudge * 0.6  # smaller opposite-side adjustment to avoid overpunish
+        else:
+            short_score += accel_nudge
+            long_score -= accel_nudge * 0.6
+
+        # Clamp to sane bounds
+        long_score = float(min(95.0, max(5.0, long_score)))
+        short_score = float(min(95.0, max(5.0, short_score)))
+
+        return {'long': long_score, 'short': short_score}
+
+    def _score_delta_regime(self, candles: List[Candle]) -> Dict[str, float]:
         if len(candles) < 6:
-            return {'long': 30, 'short': 30}
-
+            return {'long': 30.0, 'short': 30.0}
         last = candles[-1]
-        cum_delta = getattr(last, 'cum_delta_session', None) or getattr(last, 'cum_delta', 0)
-
-        # Normalize by volume
-        norm_delta = (cum_delta or 0.0) / (last.volume or 1) if last.volume else 0
-
-        # Check delta trend
-        delta_trend = self._calculate_delta_trend(candles[-6:] if len(candles) >= 6 else candles)
-
-        if (cum_delta or 0) > 0:
-            base = min(60, abs(norm_delta) * 30)
-            if delta_trend > 0:  # Strengthening
-                base *= 1.3
-            return {'long': min(75, base), 'short': 15}
-        elif (cum_delta or 0) > 0:
-            base = min(60, abs(norm_delta) * 30)
-            if delta_trend < 0:  # Strengthening
-                base *= 1.3
-            return {'long': 15, 'short': min(75, base)}
+        cum_delta = getattr(last, 'cum_delta_session', getattr(last, 'cum_delta', 0.0))
+        norm_delta = (cum_delta or 0.0) / max((last.volume or 1.0), 1.0)
+        delta_trend = self._calculate_delta_trend(candles[-self.cfg.delta_trend_lookback:] if len(candles) >= self.cfg.delta_trend_lookback else candles)
+        if (cum_delta or 0.0) > 0:
+            base = min(60.0, abs(norm_delta) * 30.0)
+            if delta_trend > 0: base *= 1.3
+            return {'long': min(75.0, base), 'short': 15.0}
+        elif (cum_delta or 0.0) < 0:  # fixed
+            base = min(60.0, abs(norm_delta) * 30.0)
+            if delta_trend < 0: base *= 1.3
+            return {'long': 15.0, 'short': min(75.0, base)}
         else:
-            return {'long': 35, 'short': 35}
+            return {'long': 35.0, 'short': 35.0}
 
-    def _score_volume_profile_pattern(self, candles: List["Candle"]) -> Dict[str, float]:
-        """Score based on volume distribution"""
+    def _score_volume_profile_pattern(self, candles: List[Candle]) -> Dict[str, float]:
         profile = self._analyze_volume_profile(candles)
-
         if not profile:
-            return {'long': 30, 'short': 30}
-
+            return {'long': 30.0, 'short': 30.0}
         if profile.get('type') == 'bullish':
             ratio = profile.get('ratio', 1.0)
-            score = min(60, ratio * 25)
-            return {'long': score, 'short': 20}
+            score = min(60.0, ratio * 25.0)
+            return {'long': score, 'short': 20.0}
         elif profile.get('type') == 'bearish':
-            ratio = 1 / profile.get('ratio', 1.0) if profile.get('ratio', 1.0) > 0 else 1
-            score = min(60, ratio * 25)
-            return {'long': 20, 'short': score}
+            r = profile.get('ratio', 1.0)
+            ratio = 1.0 / r if r > 0 else 1.0
+            score = min(60.0, ratio * 25.0)
+            return {'long': 20.0, 'short': score}
         else:
-            return {'long': 35, 'short': 35}
+            return {'long': 35.0, 'short': 35.0}
 
-    def _score_market_structure(self, candles: List["Candle"]) -> Dict[str, float]:
-        """Score based on market structure and trend"""
+    def _is_at_support(self, candles: List[Candle]) -> bool:
+        if len(candles) < 8:
+            return False
+        last = candles[-1]
+        recent_lows = [c.low for c in candles[-8:-1]]
+        support = min(recent_lows)
+        atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
+        return bool(atr) and abs(last.low - support) < atr * 0.5
+
+    def _is_at_resistance(self, candles: List[Candle]) -> bool:
+        if len(candles) < 8:
+            return False
+        last = candles[-1]
+        recent_highs = [c.high for c in candles[-8:-1]]
+        resistance = max(recent_highs)
+        atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
+        return bool(atr) and abs(last.high - resistance) < atr * 0.5
+
+    def _score_market_structure(self, candles: List[Candle]) -> Dict[str, float]:
         if len(candles) < 10:
-            return {'long': 30, 'short': 30}
-
-        # Identify trend
+            return {'long': 30.0, 'short': 30.0}
         trend = self._identify_trend(candles)
-
-        # Check key levels
         at_support = self._is_at_support(candles)
         at_resistance = self._is_at_resistance(candles)
 
         if trend == 'up':
-            base_long = 55
-            base_short = 25
-            if at_support:
-                base_long += 10  # Buying opportunity
-            elif at_resistance:
-                base_short += 10  # Potential reversal
+            base_long, base_short = 55.0, 25.0
+            if at_support: base_long += 10.0
+            elif at_resistance: base_short += 10.0
         elif trend == 'down':
-            base_long = 25
-            base_short = 55
-            if at_resistance:
-                base_short += 10  # Selling opportunity
-            elif at_support:
-                base_long += 10  # Potential reversal
-        else:  # Range
-            base_long = 40
-            base_short = 40
-            if at_support:
-                base_long += 15
-            elif at_resistance:
-                base_short += 15
-
+            base_long, base_short = 25.0, 55.0
+            if at_resistance: base_short += 10.0
+            elif at_support: base_long += 10.0
+        else:
+            base_long, base_short = 40.0, 40.0
+            if at_support: base_long += 15.0
+            elif at_resistance: base_short += 15.0
         return {'long': base_long, 'short': base_short}
 
-    def _calculate_confluence_multiplier(self, components: Dict) -> Dict[str, float]:
-        """Calculate multiplier based on signal confluence"""
-        # Count strong signals (>60 score)
-        strong_long = sum(1 for comp in components.values() if comp['long'] > 60)
-        strong_short = sum(1 for comp in components.values() if comp['short'] > 60)
+    def _calculate_confluence_multiplier(self, components: Dict[str, Dict[str, float]]) -> Dict[str, float]:
+        strong_long = sum(1 for comp in components.values() if comp['long'] > 60.0)
+        strong_short = sum(1 for comp in components.values() if comp['short'] > 60.0)
+        opposing_long = sum(1 for comp in components.values() if comp['short'] > comp['long'] + 20.0)
+        opposing_short = sum(1 for comp in components.values() if comp['long'] > comp['short'] + 20.0)
 
-        # Count opposing signals
-        opposing_long = sum(1 for comp in components.values() if comp['short'] > comp['long'] + 20)
-        opposing_short = sum(1 for comp in components.values() if comp['long'] > comp['short'] + 20)
-
-        # Calculate multipliers
         long_mult = 1.0
         short_mult = 1.0
-
-        # Boost for confluence
-        if strong_long >= 4:
-            long_mult = 1.15
-        elif strong_long >= 3:
-            long_mult = 1.08
-
-        if strong_short >= 4:
-            short_mult = 1.15
-        elif strong_short >= 3:
-            short_mult = 1.08
-
-        # Penalty for opposing signals
-        if opposing_long >= 2:
-            long_mult *= 0.85
-        if opposing_short >= 2:
-            short_mult *= 0.85
-
+        if strong_long >= 4: long_mult = 1.15
+        elif strong_long >= 3: long_mult = 1.08
+        if strong_short >= 4: short_mult = 1.15
+        elif strong_short >= 3: short_mult = 1.08
+        if opposing_long >= 2: long_mult *= 0.85
+        if opposing_short >= 2: short_mult *= 0.85
         return {'long': long_mult, 'short': short_mult}
 
-    def _calculate_session_adjustment(self, candles: List["Candle"]) -> float:
-        """Adjust scores based on session timing"""
+    def _calculate_session_adjustment(self, candles: List[Candle]) -> float:
         if not candles:
             return 1.0
-
         last = candles[-1]
-
-        # Check if in RTH
-        if hasattr(last, 'in_rth') and not last.in_rth:
-            return 0.75  # Reduce confidence in ETH
-
-        # Check session position
+        if getattr(last, 'in_rth', False) is False:
+            return 0.75
         if hasattr(last, 'session_index'):
-            if last.session_index < 3:
-                return 0.85  # Early session
-            elif 14 <= last.session_index <= 18:
-                return 0.8
-            elif last.session_index > 18:
-                return 0.90  # Late session
-
+            if last.session_index < 3: return 0.85
+            elif 14 <= last.session_index <= 18: return 0.8
+            elif last.session_index > 18: return 0.90
         return 1.0
 
-    def _calculate_volatility_adjustment(self, candles: List["Candle"]) -> float:
-        """Adjust scores based on volatility"""
+    def _calculate_volatility_adjustment(self, candles: List[Candle]) -> float:
         if len(candles) < 6:
             return 1.0
-
         last = candles[-1]
-
-        if hasattr(last, 'range_vs_atr') and last.range_vs_atr is not None:
-            if last.range_vs_atr > 2.0:
-                return 0.75  # Very high volatility
-            elif last.range_vs_atr < 0.5:
-                return 0.85  # Very low volatility
-
+        rva = getattr(last, 'range_vs_atr', None)
+        if rva is not None:
+            if rva > 2.0: return 0.75
+            elif rva < 0.5: return 0.85
         return 1.0
 
-    def _calculate_trade_confidence(self, delta_confidence: float, long_score: float,
-                                    short_score: float, components: Dict) -> float:
-        """Calculate overall trade confidence"""
-        base_confidence = delta_confidence
-
-        # Boost for clear direction
-        score_diff = abs(long_score - short_score)
-        if score_diff > 40:
-            confidence_boost = 15
-        elif score_diff > 25:
-            confidence_boost = 8
-        elif score_diff > 15:
-            confidence_boost = 3
-        else:
-            confidence_boost = -10
-
-        # Check component agreement
+    def _calculate_trade_confidence(self, delta_confidence: float, long_score: float, short_score: float, components: Dict[str, Dict[str, float]]) -> float:
+        base_conf = delta_confidence
+        diff = abs(long_score - short_score)
+        if diff > 40: cb = 15
+        elif diff > 25: cb = 8
+        elif diff > 15: cb = 3
+        else: cb = -10
         agreeing = sum(1 for comp in components.values()
                        if (long_score > short_score and comp['long'] > comp['short']) or
-                       (short_score > long_score and comp['short'] > comp['long']))
+                          (short_score > long_score and comp['short'] > comp['long']))
+        if agreeing >= 6: cb += 10
+        elif agreeing >= 4: cb += 5
+        return min(100.0, max(0.0, base_conf + cb))
 
-        if agreeing >= 6:
-            confidence_boost += 10
-        elif agreeing >= 4:
-            confidence_boost += 5
-
-        return min(100, max(0, base_confidence + confidence_boost))
-
-    def _determine_signal_strength(self, long_score: float, short_score: float,
-                                   confidence: float) -> Tuple[str, str]:
-        """Determine signal strength and primary direction"""
+    def _determine_signal_strength(self, long_score: float, short_score: float, confidence: float) -> Tuple[str, str]:
         diff = abs(long_score - short_score)
-
         if diff < 10 or confidence < 40:
             return "no_signal", "neutral"
-
         primary_direction = "long" if long_score > short_score else "short"
-
-        if diff > 35 and confidence >= 70:
-            strength = "strong"
-        elif diff > 20 and confidence >= 50:
-            strength = "moderate"
-        else:
-            strength = "weak"
-
+        if diff > 35 and confidence >= 70: strength = "strong"
+        elif diff > 20 and confidence >= 50: strength = "moderate"
+        else: strength = "weak"
         return strength, primary_direction
 
-    def _calculate_risk_metrics_for_trade(self, candles: List["Candle"],
-                                          direction: str,  rr_steps: Tuple[float, ...] = (1.75, 2.0, 2.5)) -> Dict:
-        """Calculate risk metrics for the trade"""
+    def _calculate_risk_metrics_for_trade(self, candles: List[Candle], direction: str, rr_steps: Tuple[float, ...] = (1.75, 2.0, 2.5)) -> Dict[str, Any]:
         if len(candles) < 3:
             return {'risk_reward': 1.0, 'stop_atr': 1.5, 'target_atr': 2.0}
-
         last = candles[-1]
         atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
-
         if direction == "long":
             recent_low = min(c.low for c in candles[-3:])
             stop_distance = last.close - recent_low
@@ -1955,40 +1568,26 @@ class OrderFlowAnalyzer:
             recent_high = max(c.high for c in candles[-3:])
             stop_distance = recent_high - last.close
         else:
-            stop_distance = atr * 1.5
+            stop_distance = (atr or 0.0) * 1.5
+        stop_atr = stop_distance / atr if atr and atr > 0 else 1.5
 
-        stop_atr = stop_distance / atr if atr > 0 else 1.5
-
-        # Dynamic target based on momentum
-        if hasattr(last, 'momentum_score'):
-            if abs(last.momentum_score) > 0.75:
-                target_multiplier = 2.5
-            elif abs(last.momentum_score) > 0.5:
-                target_multiplier = 2.0
-            else:
-                target_multiplier = 1.75
-        else:
-            target_multiplier = 2.0
-
+        ms = getattr(last, 'momentum_score', 0.0)
+        if abs(ms) > 0.75: target_multiplier = 2.5
+        elif abs(ms) > 0.5: target_multiplier = 2.0
+        else: target_multiplier = 1.75
         target_atr = stop_atr * target_multiplier
 
         return {
-            'risk_reward': target_multiplier,
+            'risk_reward': float(target_multiplier),
             'stop_atr': round(stop_atr, 2),
             'target_atr': round(target_atr, 2)
         }
 
-    def _determine_position_size(self, confidence: float, signal_strength: str,
-                                 risk_metrics: Dict) -> str:
-        """Determine recommended position size"""
+    def _determine_position_size(self, confidence: float, signal_strength: str, risk_metrics: Dict[str, Any]) -> str:
         if signal_strength == "no_signal":
             return "none"
-
         if signal_strength == "strong" and confidence >= 70:
-            if risk_metrics['risk_reward'] >= 2:
-                return "full"
-            else:
-                return "half"
+            return "full" if risk_metrics['risk_reward'] >= 2.0 else "half"
         elif signal_strength == "moderate" and confidence >= 51:
             return "half"
         elif signal_strength == "weak" or confidence < 50:
@@ -1996,22 +1595,14 @@ class OrderFlowAnalyzer:
         else:
             return "quarter"
 
-    def _generate_entry_strategy(self, analysis_result: OrderFlowAnalysisResult,
-                                 direction: str, candles: List["Candle"]) -> str:
-        """Generate specific entry strategy"""
+    def _generate_entry_strategy(self, analysis_result: OrderFlowAnalysisResult, direction: str, candles: List[Candle]) -> str:
         if direction == "neutral":
             return "No entry - wait for clearer signal"
-
         last = candles[-1]
-
-        # Based on pattern type
         if 'reversal' in analysis_result.signal:
             return f"Wait for confirmation candle in {direction} direction"
         elif 'absorption' in analysis_result.pattern:
-            if direction == "long":
-                return f"Enter on break above {last.high:.2f}"
-            else:
-                return f"Enter on break below {last.low:.2f}"
+            return f"Enter on break above {last.high:.2f}" if direction == "long" else f"Enter on break below {last.low:.2f}"
         elif analysis_result.micro_confidence >= 80:
             return f"Enter at market or limit near {last.close:.2f}"
         else:
@@ -2022,170 +1613,193 @@ class OrderFlowAnalyzer:
                 resistance = max(c.high for c in candles[-3:])
                 return f"Enter on pullback to resistance near {resistance:.2f}"
 
-    def _generate_stop_strategy(self, direction: str, candles: List["Candle"],
-                                risk_metrics: Dict) -> str:
-        """Generate stop loss strategy"""
+    def _generate_stop_strategy(self, direction: str, candles: List[Candle], risk_metrics: Dict[str, Any]) -> str:
         if direction == "neutral":
             return "N/A"
-
         last = candles[-1]
         atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
-
         if direction == "long":
             recent_low = min(c.low for c in candles[-3:])
-            stop_price = recent_low - (atr * 0.2)
-            return f"Initial stop at {stop_price:.2f} ({risk_metrics['stop_atr']:.1f} ATR)"
+            stop_price = recent_low - (atr * 0.2 if atr else 0.0)
         else:
             recent_high = max(c.high for c in candles[-3:])
-            stop_price = recent_high + (atr * 0.2)
-            return f"Initial stop at {stop_price:.2f} ({risk_metrics['stop_atr']:.1f} ATR)"
+            stop_price = recent_high + (atr * 0.2 if atr else 0.0)
+        return f"Initial stop at {stop_price:.2f} ({risk_metrics['stop_atr']:.1f} ATR)"
 
-    def _generate_target_strategy(self, direction: str, candles: List["Candle"],
-                                  risk_metrics: Dict) -> str:
-        """Generate target strategy"""
+    def _generate_target_strategy(self, direction: str, candles: List[Candle], risk_metrics: Dict[str, Any]) -> str:
         if direction == "neutral":
             return "N/A"
-
         last = candles[-1]
         atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
-
-        target_distance = atr * risk_metrics['target_atr']
-
+        target_distance = (atr or 0.0) * risk_metrics['target_atr']
         if direction == "long":
-            target1 = last.close + (target_distance * 0.5)
-            target2 = last.close + target_distance
-            return f"T1: {target1:.2f}, T2: {target2:.2f} ({risk_metrics['target_atr']:.1f} ATR)"
+            t1 = last.close + (target_distance * 0.5)
+            t2 = last.close + target_distance
         else:
-            target1 = last.close - (target_distance * 0.5)
-            target2 = last.close - target_distance
-            return f"T1: {target1:.2f}, T2: {target2:.2f} ({risk_metrics['target_atr']:.1f} ATR)"
+            t1 = last.close - (target_distance * 0.5)
+            t2 = last.close - target_distance
+        return f"T1: {t1:.2f}, T2: {t2:.2f} ({risk_metrics['target_atr']:.1f} ATR)"
 
-    def _assess_entry_quality(self, signal_strength: str, confidence: float,
-                              risk_reward: float) :
-        """Assess overall entry quality"""
-        score = 0
+    def _assess_entry_quality(self, signal_strength: str, confidence: float, risk_reward: float) -> Tuple[float, EntryQuality]:
+        score = 0.0
         if signal_strength == "no_signal":
             return score, EntryQuality.POOR
+        score += 40.0 if signal_strength == "strong" else 25.0 if signal_strength == "moderate" else 10.0
+        if confidence >= 70: score += 30.0
+        elif confidence >= 60: score += 25.0
+        elif confidence >= 50: score += 20.0
+        else: score += 10.0
+        if risk_reward >= 2.5: score += 30.0
+        elif risk_reward >= 2.0: score += 25.0
+        elif risk_reward >= 1.75: score += 20.0
+        else: score += 10.0
 
+        if score >= 80: quality = EntryQuality.EXCELLENT
+        elif score >= 60: quality = EntryQuality.GOOD
+        elif score >= 40: quality = EntryQuality.FAIR
+        else: quality = EntryQuality.POOR
+        return score, quality
 
+    def calculate_trade_score(
+            self,
+            candles: List[Candle],
+            analysis_result: Optional[OrderFlowAnalysisResult] = None
+    ) -> TradeScore:
+        """
+        Calculate comprehensive trade scores using existing analysis.
+        Hardened for weight normalization, per-component clamping,
+        and NaN/inf safety.
+        """
+        import math
 
-        # Signal strength scoring
-        if signal_strength == "strong":
-            score += 40
-        elif signal_strength == "moderate":
-            score += 25
-        else:
-            score += 10
+        def _clamp01(x: float) -> float:
+            return min(100.0, max(0.0, float(x)))
 
-        # Confidence scoring
-        if confidence >= 70:
-            score += 30
-        elif confidence >= 60:
-            score += 25
-        elif confidence >= 50:
-            score += 20
-        else:
-            score += 10
+        def _is_finite(x: float) -> bool:
+            return not (x is None or isinstance(x, float) and (math.isnan(x) or math.isinf(x)))
 
-        # Risk/reward scoring
-        if risk_reward >= 2.5:
-            score += 30
-        elif risk_reward >= 2:
-            score += 25
-        elif risk_reward >= 1.75:
-            score += 20
-        else:
-            score += 10
+        # 0) Analysis (run if not provided)
+        if analysis_result is None:
+            analysis_result = self.analyze_order_flow_pattern(candles, ensure_enriched="session")
 
-        if score >= 80:
-            return score, EntryQuality.EXCELLENT
-        elif score >= 60:
-            return score, EntryQuality.GOOD
-        elif score >= 40:
-            return score, EntryQuality.FAIR
-        else:
-            return score, EntryQuality.POOR
+        # 1) Per-component scores (clamped & finite)
+        components: Dict[str, Dict[str, float]] = {
+            'microstructure': self._score_microstructure_pattern(
+                analysis_result.pattern, analysis_result.micro_confidence
+            ),
+            'absorption': self._score_absorption_pattern(
+                analysis_result.absorption_type, analysis_result.absorption_strength, candles
+            ),
+            'divergence': self._score_divergence_pattern(
+                analysis_result.divergence_type, analysis_result.divergence_strength, candles
+            ),
+            'momentum': self._score_momentum_pattern(
+                analysis_result.momentum_score, candles
+            ),
+            'delta_regime': self._score_delta_regime(candles),
+            'volume_profile': self._score_volume_profile_pattern(candles),
+            'market_structure': self._score_market_structure(candles),
+        }
 
-    # Helper methods (add to OrderFlowAnalyzer class)
-    def _is_volume_expanding(self, candles: List["Candle"], window: int = 3) -> bool:
-        """Check if volume is expanding"""
-        if len(candles) < window:
-            return False
-        recent = candles[-window:]
-        volumes = [c.volume or 0 for c in recent]
-        return self._linreg_slope(volumes) > 0
+        # sanitize & clamp component entries
+        for k, v in components.items():
+            l = v.get('long', 0.0)
+            s = v.get('short', 0.0)
+            l = 0.0 if not _is_finite(l) else _clamp01(l)
+            s = 0.0 if not _is_finite(s) else _clamp01(s)
+            components[k] = {'long': l, 'short': s}
 
-    def _is_price_confirming(self, candles: List["Candle"], direction: str) -> bool:
-        """Check if price is confirming the signal"""
+        # 2) Weights (normalize defensively)
+        weights = {
+            'microstructure': 0.25,
+            'absorption': 0.20,
+            'divergence': 0.15,
+            'momentum': 0.20,
+            'delta_regime': 0.10,
+            'volume_profile': 0.05,
+            'market_structure': 0.05,
+        }
+        wsum = sum(weights.values()) or 1.0
+        norm_weights = {k: v / wsum for k, v in weights.items()}
+
+        # 3) Base composite
+        long_score = sum(components[k]['long'] * norm_weights.get(k, 0.0) for k in components)
+        short_score = sum(components[k]['short'] * norm_weights.get(k, 0.0) for k in components)
+
+        # 4) Confluence multiplier (then clamp later)
+        confluence_mult = self._calculate_confluence_multiplier(components)
+        long_score *= confluence_mult['long']
+        short_score *= confluence_mult['short']
+
+        # 5) Session & volatility adjustments (apply to both sides)
+        session_adj = self._calculate_session_adjustment(candles)
+        volatility_adj = self._calculate_volatility_adjustment(candles)
+        adj_factor = session_adj * volatility_adj
+        long_score *= adj_factor
+        short_score *= adj_factor
+
+        # 6) Safety clamp before downstream decisions
+        long_score = _clamp01(long_score)
+        short_score = _clamp01(short_score)
+
+        # 7) Confidence — align with adjusted scores; guard finite
+        base_conf = analysis_result.delta_confidence if _is_finite(analysis_result.delta_confidence) else 50.0
+        confidence = self._calculate_trade_confidence(base_conf, long_score, short_score, components)
+        confidence = _clamp01(confidence)
+
+        # 8) Direction & strength
+        net_score = long_score - short_score
+        signal_strength, primary_direction = self._determine_signal_strength(long_score, short_score, confidence)
+
+        # 9) Risk & sizing
+        risk_metrics = self._calculate_risk_metrics_for_trade(candles, primary_direction)
+        position_size = self._determine_position_size(confidence, signal_strength, risk_metrics)
+
+        # 10) Entry/exit plans
+        entry_strategy = self._generate_entry_strategy(analysis_result, primary_direction, candles)
+        stop_strategy = self._generate_stop_strategy(primary_direction, candles, risk_metrics)
+        target_strategy = self._generate_target_strategy(primary_direction, candles, risk_metrics)
+
+        # 11) Entry quality
+        quality_score, entry_quality = self._assess_entry_quality(
+            signal_strength, confidence, risk_metrics['risk_reward']
+        )
+
+        # Map strength to enum
+        sig_enum = (
+            SignalStrength.STRONG if signal_strength == "strong" else
+            SignalStrength.MODERATE if signal_strength == "moderate" else
+            SignalStrength.WEAK if signal_strength == "weak" else
+            SignalStrength.NO_SIGNAL
+        )
+
+        return TradeScore(
+            entry_quality_score=quality_score,
+            long_score=long_score,
+            short_score=short_score,
+            net_score=min(100.0, max(-100.0, net_score)),
+            confidence=confidence,
+            components=components,
+            signal_strength=sig_enum,
+            entry_quality=entry_quality,
+            risk_reward=float(risk_metrics['risk_reward']),
+            primary_direction=primary_direction,
+            position_size=position_size,
+            entry_strategy=entry_strategy,
+            stop_strategy=stop_strategy,
+            target_strategy=target_strategy
+        )
+
+    # -------- ATR --------
+    def _calculate_simple_atr(self, candles: List[Candle], period: int = 6) -> float:
         if len(candles) < 2:
-            return False
-        if direction == 'bullish':
-            return candles[-1].close > candles[-2].close
-        else:
-            return candles[-1].close < candles[-2].close
-
-    def _calculate_momentum_acceleration(self, candles: List["Candle"]) -> float:
-        """Calculate momentum acceleration"""
-        if len(candles) < 6:
             return 0.0
-
-        # Compare recent momentum to earlier momentum
-        recent = self.calculate_momentum_score(candles[-3:])
-        earlier = self.calculate_momentum_score(candles[-6:-3])
-
-        return recent - earlier
-
-    def _calculate_delta_trend(self, candles: List["Candle"]) -> float:
-        """Calculate trend in delta"""
-        if len(candles) < 3:
-            return 0.0
-
-        deltas = []
-        for c in candles:
-            delta = getattr(c, 'composite_delta', None) or \
-                    getattr(c, 'delta_proxy', 0)
-            deltas.append(delta)
-
-        return self._linreg_slope(deltas)
-
-    def _is_at_support(self, candles: List["Candle"]) -> bool:
-        """Check if price is at support"""
-        if len(candles) < 8:
-            return False
-
-        last = candles[-1]
-        recent_lows = [c.low for c in candles[-8:-1]]
-        support = min(recent_lows)
-
-        # Check if close to support (within 0.5 ATR)
-        atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
-        return abs(last.low - support) < atr * 0.5
-
-    def _is_at_resistance(self, candles: List["Candle"]) -> bool:
-        """Check if price is at resistance"""
-        if len(candles) < 8:
-            return False
-
-        last = candles[-1]
-        recent_highs = [c.high for c in candles[-8:-1]]
-        resistance = max(recent_highs)
-
-        # Check if close to resistance (within 0.5 ATR)
-        atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
-        return abs(last.high - resistance) < atr * 0.5
-
-    def _calculate_simple_atr(self, candles: List["Candle"], period: int = 6) -> float:
-        """Calculate simple ATR if not available"""
-        if len(candles) < 2:
-            return 0.0
-
-        true_ranges = []
-        for i in range(1, min(len(candles), period + 1)):
-            high = candles[i].high
-            low = candles[i].low
-            prev_close = candles[i - 1].close
-
-            tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        true_ranges: List[float] = []
+        start = max(1, len(candles) - period)
+        for i in range(start, len(candles)):
+            h = candles[i].high
+            l = candles[i].low
+            pc = candles[i - 1].close
+            tr = max(h - l, abs(h - pc), abs(l - pc))
             true_ranges.append(tr)
-
-        return sum(true_ranges) / len(true_ranges) if true_ranges else 0.0
+        return (sum(true_ranges) / len(true_ranges)) if true_ranges else 0.0
