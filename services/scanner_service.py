@@ -46,6 +46,7 @@ class ScannerService:
             order_execution_service: OrderExecutionService
     ):
         self.ticker_file_path = Path(ticker_file_path)
+        self.ticker_do_not_trade_file_path = Path("data/do_not_trade_tickers.txt")
         self.trade_config_file = Path(TRADE_CONFIG_FILE)
         self.daily_stats_service = DailyStatsService(DATABASE_PATH)
         self.trade_config: Optional[TradeConfig] = None
@@ -92,6 +93,22 @@ class ScannerService:
         except Exception as e:
             self.logger.error(f"Error loading tickers: {e}")
             return []
+
+    def load_do_not_trade_tickers(self) -> List[str]:
+        """Load tickers from text file, one ticker per line"""
+        self.logger.debug(f"Loading tickers from {self.ticker_file_path}")
+        try:
+            with open(self.ticker_do_not_trade_file_path, 'r') as file:
+                tickers = [line.strip().upper() for line in file if line.strip()]
+
+            return tickers
+        except FileNotFoundError:
+            self.logger.error(f"Ticker file not found: {self.ticker_do_not_trade_file_path}")
+            return []
+        except Exception as e:
+            self.logger.error(f"Error loading tickers: {e}")
+            return []
+
     def is_price_extended(self, candle):
         """
         Simple boolean check if price is extended from VWAP
@@ -1179,7 +1196,9 @@ class ScannerService:
         if not tickers:
             self.logger.warning("No tickers to scan")
             return
+        do_not_trade_tickers = self.load_do_not_trade_tickers()
 
+        tickers = [t for t in tickers if t not in do_not_trade_tickers]
         self.logger.info(f"Starting scan for {len(tickers)} tickers")
         spy_candles_15min = await self.candlestick_service.get_15min_bars("SPY")
         # Create tasks for concurrent scanning

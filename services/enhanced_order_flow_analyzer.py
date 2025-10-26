@@ -56,8 +56,12 @@ class EnhancedTradeScore(TradeScore):
             base_dict.update({
                 'candlestick_pattern': self.candlestick_context.pattern_name,
                 'pattern_strength': self.candlestick_context.pattern_strength.name,
-                'pattern_confluence': self.pattern_confluence
+                'pattern_confluence': self.pattern_confluence,
+                'pattern_confidence': round(self.candlestick_context.confidence_score, 1),
+                'pattern_with_volume': bool(self.candlestick_context.with_volume),
+                'pattern_at_key_level': bool(self.candlestick_context.at_key_level),
             })
+
         return base_dict
 
 
@@ -68,6 +72,15 @@ class EnhancedOrderFlowAnalysisResult(OrderFlowAnalysisResult):
     candlestick_strength: str = "neutral"
     pattern_confidence: float = 0.0
     pattern_order_flow_alignment: bool = False
+
+    def to_dict(self) -> Dict[str, str]:
+        d = super().to_dict()
+        d['candlestick_pattern'] = self.candlestick_pattern
+        d['candlestick_strength'] = self.candlestick_strength
+        d['pattern_confidence'] = f"{self.pattern_confidence:.1f}"
+        d['pattern_order_flow_alignment'] = str(self.pattern_order_flow_alignment)
+        return d
+
 
 class SimplifiedCandlestickAnalyzer:
     """Simplified candlestick pattern analyzer without zones"""
@@ -235,7 +248,9 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
 
         # Check volume confirmation
         volume_ratio = self._calculate_volume_ratio(current, candles)
-        with_volume = volume_ratio > self.volume_confirmation_mult
+        # with_volume = volume_ratio > self.volume_confirmation_mult
+        vz = getattr(current, 'vol_z_session', getattr(current, 'vol_z', 0.0)) or 0.0
+        with_volume = (abs(vz) >= 1.0)  # ~ > 1 std dev above session mean
 
         # Calculate pattern confidence
         confidence_score = self._calculate_pattern_confidence(
@@ -332,19 +347,35 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
         enhanced_components = dict(base_score.components)
         enhanced_components['candlestick'] = self._score_candlestick_pattern(candlestick_context)
 
-        # Recalculate weighted scores
-        weights = self._get_enhanced_weights()
-        long_score = sum(enhanced_components[key]['long'] * weights.get(key, 0.05)
-                         for key in enhanced_components)
-        short_score = sum(enhanced_components[key]['short'] * weights.get(key, 0.05)
-                          for key in enhanced_components)
+        w = max(0.0, min(0.3, self.pattern_weight))  # cap to 30%
+        c = enhanced_components['candlestick']
+        c_long = max(0.0, min(100.0, c['long']))
+        c_short = max(0.0, min(100.0, c['short']))
+        long_score = base_score.long_score + w * (c_long - base_score.long_score)
+        short_score = base_score.short_score + w * (c_short - base_score.short_score)
 
-        # Apply pattern-based adjustments
+        # Optional punch if strong + vol confirmed
         if candlestick_context.with_volume and candlestick_context.confidence_score > 70:
-            if candlestick_context.pattern_strength in [CandlePattern.STRONG_BULLISH, CandlePattern.BULLISH]:
-                long_score *= 1.1
-            elif candlestick_context.pattern_strength in [CandlePattern.STRONG_BEARISH, CandlePattern.BEARISH]:
-                short_score *= 1.1
+            if candlestick_context.pattern_strength in (CandlePattern.STRONG_BULLISH, CandlePattern.BULLISH):
+                long_score = min(100.0, long_score * 1.1)
+            elif candlestick_context.pattern_strength in (CandlePattern.STRONG_BEARISH, CandlePattern.BEARISH):
+                short_score = min(100.0, short_score * 1.1)
+        # Also keep them non-negative
+        long_score = max(0.0, min(100.0, long_score))
+        short_score = max(0.0, min(100.0, short_score))
+        # Recalculate weighted scores
+        # weights = self._get_enhanced_weights()
+        # long_score = sum(enhanced_components[key]['long'] * weights.get(key, 0.05)
+        #                  for key in enhanced_components)
+        # short_score = sum(enhanced_components[key]['short'] * weights.get(key, 0.05)
+        #                   for key in enhanced_components)
+        #
+        # # Apply pattern-based adjustments
+        # if candlestick_context.with_volume and candlestick_context.confidence_score > 70:
+        #     if candlestick_context.pattern_strength in [CandlePattern.STRONG_BULLISH, CandlePattern.BULLISH]:
+        #         long_score *= 1.1
+        #     elif candlestick_context.pattern_strength in [CandlePattern.STRONG_BEARISH, CandlePattern.BEARISH]:
+        #         short_score *= 1.1
 
         # Check pattern confluence
         pattern_confluence = self._check_pattern_confluence(analysis_result, candlestick_context)
@@ -388,9 +419,9 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
 
         return EnhancedTradeScore(
             entry_quality_score=quality_score,
-            long_score=min(100, max(0, long_score)),
-            short_score=min(100, max(0, short_score)),
-            net_score=min(100, max(-100, net_score)),
+            long_score=long_score,
+            short_score=short_score,
+            net_score=net_score,
             confidence=confidence,
             components=enhanced_components,
             signal_strength=sig_strength,
@@ -407,35 +438,15 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
 
     # Helper methods
 
-    def _check_key_level(self, current_candle, candles: List["Candle"]) -> bool:
-        """Check if price is at a key support/resistance level"""
-        if len(candles) < self.key_level_lookback:
-            return False
+    def _check_key_level(self, last, candles) -> bool:
+        # Reuse existing helpers for coherence with scoring
+        return self._is_at_support(candles) or self._is_at_resistance(candles)
 
-        recent = candles[-self.key_level_lookback:]
-        highs = [c.high for c in recent[:-1]]
-        lows = [c.low for c in recent[:-1]]
-
-        recent_high = max(highs)
-        recent_low = min(lows)
-        avg_range = sum(c.high - c.low for c in recent) / len(recent)
-
-        # Check if near recent high/low
-        near_resistance = abs(current_candle.high - recent_high) < avg_range * 0.3
-        near_support = abs(current_candle.low - recent_low) < avg_range * 0.3
-
-        return near_resistance or near_support
-
-    def _calculate_volume_ratio(self, current_candle, candles: List["Candle"]) -> float:
-        """Calculate volume ratio vs average"""
-        if len(candles) < 20:
-            return 1.0
-
-        avg_volume = sum(c.volume for c in candles[-20:-1]) / 19
-        if avg_volume == 0:
-            return 1.0
-
-        return current_candle.volume / avg_volume
+    def _calculate_volume_ratio(self, current, candles) -> float:
+        # Prefer session z-score when available
+        vz = getattr(current, 'vol_z_session', getattr(current, 'vol_z', 0.0)) or 0.0
+        # Convert a z-score back to a rough multiplicative ratio (approx): 1 + 0.5*|z|
+        return 1.0 + 0.5 * abs(vz)
 
     def _calculate_pattern_confidence(self, pattern_type: PatternType,
                                       pattern_strength: CandlePattern,
@@ -485,26 +496,16 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
 
         return desc
 
-    def _check_pattern_orderflow_alignment(self, base_result: OrderFlowAnalysisResult,
-                                           candlestick_context: CandlestickContext) -> bool:
-        """Check if candlestick pattern aligns with order flow"""
-        bullish_patterns = [CandlePattern.STRONG_BULLISH, CandlePattern.BULLISH]
-        bearish_patterns = [CandlePattern.STRONG_BEARISH, CandlePattern.BEARISH]
+    def _check_pattern_orderflow_alignment(self, base_result, ctx) -> bool:
+        bullish = ctx.pattern_strength in (CandlePattern.BULLISH, CandlePattern.STRONG_BULLISH)
+        bearish = ctx.pattern_strength in (CandlePattern.BEARISH, CandlePattern.STRONG_BEARISH)
 
-        # Check momentum alignment
-        if hasattr(base_result, 'momentum_score'):
-            if candlestick_context.pattern_strength in bullish_patterns:
-                return base_result.momentum_score > 0
-            elif candlestick_context.pattern_strength in bearish_patterns:
-                return base_result.momentum_score < 0
+        ms = getattr(base_result, 'momentum_score', 0.0)
+        if abs(ms) > 0.05:  # ignore micro noise
+            return (bullish and ms > 0) or (bearish and ms < 0)
 
-        # Check direction alignment
-        if base_result.direction == "bullish":
-            return candlestick_context.pattern_strength in bullish_patterns
-        elif base_result.direction == "bearish":
-            return candlestick_context.pattern_strength in bearish_patterns
-
-        return False
+        dirn = (getattr(base_result, 'direction', '') or '').lower()
+        return (bullish and dirn == 'bullish') or (bearish and dirn == 'bearish')
 
     def _enhance_strength_with_pattern(self, base_strength: str,
                                        candlestick_context: CandlestickContext,
@@ -557,8 +558,7 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
         )
 
     def _get_enhanced_weights(self) -> Dict[str, float]:
-        """Get component weights including candlestick pattern"""
-        return {
+        w = {
             'microstructure': 0.20,
             'absorption': 0.15,
             'divergence': 0.12,
@@ -566,44 +566,39 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
             'delta_regime': 0.10,
             'volume_profile': 0.05,
             'market_structure': 0.05,
-            'candlestick': self.pattern_weight  # 0.15 default
+            'candlestick': float(getattr(self, 'pattern_weight', 0.15)),
         }
+        s = sum(w.values()) or 1.0
+        return {k: v / s for k, v in w.items()}
 
-    def _score_candlestick_pattern(self, candlestick_context: CandlestickContext) -> Dict[str, float]:
-        """Score based on candlestick pattern"""
-        base = {'long': 30, 'short': 30}
+    def _score_candlestick_pattern(self, ctx: CandlestickContext) -> Dict[str, float]:
+        # Baselines per pattern strength
+        if ctx.pattern_strength == CandlePattern.STRONG_BULLISH:
+            base = (85, 15)
+        elif ctx.pattern_strength == CandlePattern.BULLISH:
+            base = (65, 25)
+        elif ctx.pattern_strength == CandlePattern.STRONG_BEARISH:
+            base = (15, 85)
+        elif ctx.pattern_strength == CandlePattern.BEARISH:
+            base = (25, 65)
+        elif ctx.pattern_strength == CandlePattern.NEUTRAL:
+            base = (40, 40)
+        else:
+            base = (30, 30)
 
-        if candlestick_context.pattern_strength == CandlePattern.STRONG_BULLISH:
-            base = {'long': 85, 'short': 15}
-        elif candlestick_context.pattern_strength == CandlePattern.BULLISH:
-            base = {'long': 65, 'short': 25}
-        elif candlestick_context.pattern_strength == CandlePattern.STRONG_BEARISH:
-            base = {'long': 15, 'short': 85}
-        elif candlestick_context.pattern_strength == CandlePattern.BEARISH:
-            base = {'long': 25, 'short': 65}
-        elif candlestick_context.pattern_strength == CandlePattern.NEUTRAL:
-            base = {'long': 40, 'short': 40}
-
-        # Apply confidence adjustment
-        conf_mult = candlestick_context.confidence_score / 100
-        base['long'] = base['long'] * (0.5 + 0.5 * conf_mult)
-        base['short'] = base['short'] * (0.5 + 0.5 * conf_mult)
-
-        return base
+        conf = max(0.0, min(1.0, ctx.confidence_score / 100.0))
+        # Pull toward neutral (40/40) when confidence is low; keep directional bias when high.
+        long = 40 + conf * (base[0] - 40)
+        short = 40 + conf * (base[1] - 40)
+        return {'long': long, 'short': short}
 
     def _check_pattern_confluence(self, analysis_result,
-                                  candlestick_context: CandlestickContext) -> bool:
-        """Check if pattern aligns with order flow signals"""
-        bullish_signals = ["bullish", "continuation_bullish", "reversal_bullish"]
-        bearish_signals = ["bearish", "continuation_bearish", "reversal_bearish"]
-
-        signal_lower = analysis_result.signal.lower() if hasattr(analysis_result, 'signal') else ""
-
-        if candlestick_context.pattern_strength in [CandlePattern.STRONG_BULLISH, CandlePattern.BULLISH]:
-            return any(bs in signal_lower for bs in bullish_signals)
-        elif candlestick_context.pattern_strength in [CandlePattern.STRONG_BEARISH, CandlePattern.BEARISH]:
-            return any(bs in signal_lower for bs in bearish_signals)
-
+                                  ctx: CandlestickContext) -> bool:
+        dirn = getattr(analysis_result, 'direction', '').lower()
+        bullish = ctx.pattern_strength in (CandlePattern.BULLISH, CandlePattern.STRONG_BULLISH)
+        bearish = ctx.pattern_strength in (CandlePattern.BEARISH, CandlePattern.STRONG_BEARISH)
+        if bullish and dirn == 'bullish': return True
+        if bearish and dirn == 'bearish': return True
         return False
 
     def _calculate_enhanced_confidence(self, base_confidence: float,
@@ -629,6 +624,8 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
     def _generate_enhanced_entry_strategy(self, direction: str,
                                           candles: List["Candle"],
                                           candlestick_context: CandlestickContext) -> str:
+        if direction == "neutral":
+            return "No entry – wait for clearer signal or confirmation"
         """Generate entry strategy with pattern awareness"""
         last = candles[-1]
 
@@ -648,6 +645,8 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
     def _generate_enhanced_stop_strategy(self, direction: str,
                                          candles: List["Candle"],
                                          candlestick_context: CandlestickContext) -> str:
+        if direction == "neutral":
+            return "N/A"
         """Generate stop strategy with pattern awareness"""
         last = candles[-1]
         atr = self._calculate_simple_atr(candles)
@@ -667,6 +666,8 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
     def _generate_enhanced_target_strategy(self, direction: str,
                                            candles: List["Candle"],
                                            candlestick_context: CandlestickContext) -> str:
+        if direction == "neutral":
+            return "N/A"
         """Generate target strategy with pattern awareness"""
         last = candles[-1]
         atr = self._calculate_simple_atr(candles)
@@ -691,9 +692,7 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
                                           candlestick_context: CandlestickContext) -> str:
         """Determine position size with pattern consideration"""
         if signal_strength == "strong" and confidence >= 70:
-            if candlestick_context.confidence_score > 80:
-                return "full"
-            return "three_quarters"
+            return "full" if candlestick_context.confidence_score > 80 else "half"
         elif signal_strength == "moderate" and confidence >= 50:
             return "half"
         else:
