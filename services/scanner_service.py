@@ -203,17 +203,9 @@ class ScannerService:
             }
         })
 
-        simulator = MarketCorrelationAnalyzer(
-            component_weights={
-                'vwap': 0.20,
-                'supertrend': 0.20,
-                'momentum': 0.15,
-                'volume': 0.2,
-                'candlestick': 0.2,
-                'zones': 0.05
-            }
-        )
-        entry_signal_on_correleation, high_confidence_entry, corr_signal, vwap_relative_strength = await simulator.check_entry_conditions(
+        simulator = MarketCorrelationAnalyzer(skip_high_corr=True, high_corr_threshold=0.90, gate_on_abs_corr=True)
+
+        entry_signal_on_correleation, high_confidence_entry, corr_signal, vwap_relative_strength = simulator.check_entry_conditions(
             ticker=ticker,
             candles_15min=candles_15min,  # List of Candle objects
             spy_candles_15min=spy_candles_15min,  # List of Candle objects
@@ -277,6 +269,11 @@ class ScannerService:
             all_conditions_met = False
         if adx_signal != True:
             conditions_bag.append(f"FAIL:: ADX signal not bullish")
+            all_conditions_met = False
+        proceed = (corr_signal in (RelativeStrengthSignal.GOOD, RelativeStrengthSignal.BETTER, RelativeStrengthSignal.BEST))
+
+        if not proceed:
+            conditions_bag.append(f"FAIL:: Market correlation analyzer conditions not met")
             all_conditions_met = False
         if vwap_relative_strength < 0:
             conditions_bag.append(f"FAIL:: Market correlation analyzer conditions not met")
@@ -360,9 +357,6 @@ class ScannerService:
                 conditions_bag.append(f"FAIL: Current close below session high after red bar")
                 all_conditions_met = False
 
-        # if not (abs(prev_bar.close - prev_bar.open) > (prev_bar.high - prev_bar.low) * 0.1):
-        #     conditions_bag.append(f"FAIL: Previous bar body too small")
-        #     all_conditions_met = False
 
         if not current_candle.is_bull_bar:
             conditions_bag.append(f"FAIL: Current candle is not bull bar")
@@ -372,9 +366,6 @@ class ScannerService:
             conditions_bag.append(f"FAIL: Current candle has long upper wick")
             all_conditions_met = False
 
-        # if abs(current_candle.ema20 - current_candle.ema39) < 0.01 and current_candle.close < current_candle.ema20:
-        #     conditions_bag.append(f"FAIL: EMA20 and EMA39 too close")
-        #     all_conditions_met = False
 
         if current_candle.close <= current_candle.ema39:
             conditions_bag.append(f"FAIL: Close below EMA39")
@@ -411,6 +402,7 @@ class ScannerService:
 
         cumulative_volume = 0
         low_of_the_day = None
+        ib_low_broken = False
         for candle in candles_15min:
             candle_date = candle.timestamp.date()
             candle_time = candle.timestamp.time()
@@ -425,6 +417,8 @@ class ScannerService:
                     first_bar_z_top = (candle.zSignal is not None and candle.zSignal.signal_type == ZigZagSignalType.TOP)
                     # self.logger.debug(f"{ticker}: Day open: {day_open}, Initial IB high: {ib_high}")
                 cumulative_volume += candle.volume
+                if candle.close < ib_low or candle.open < ib_low:
+                    ib_low_broken = True
                 num_day_bars += 1
                 if low_of_the_day is None or candle.low < low_of_the_day:
                     low_of_the_day = candle.low
@@ -440,6 +434,19 @@ class ScannerService:
             "ib_low": ib_low,
             "ib_close": ib_close
         })
+
+        if daily_stats and daily_stats.atr:
+            normalized_ib = (ib_high - ib_low) / daily_stats.atr
+            report_bag["normalized_ib"] = round(normalized_ib, 2)
+            if normalized_ib > 0.55:
+                conditions_bag.append(f"FAIL: Initial balance too wide ({round(normalized_ib,2)} ATR)")
+                all_conditions_met = False
+        if ib_low_broken and entry_signal_on_correleation == False:
+            conditions_bag.append(f"FAIL: Initial balance low broken before entry signal")
+            all_conditions_met = False
+        if ib_low_broken and current_candle.close < ib_high:
+            conditions_bag.append(f"WARN: Initial balance low broken but price recovered below IB high")
+            all_conditions_met = False
         last_z_top = None
         # Find the highest price and its timestamp (excluding current candle)
         high_of_day = None
@@ -484,20 +491,8 @@ class ScannerService:
             conditions_bag.append(f"FAIL: Cumulative volume too low ({cumulative_volume} vs {num_day_bars * 25000})")
             all_conditions_met = False
 
-        # Optional: Compare current candle with day high
-        # if high_of_day and current_candle.high >= high_of_day:
-        #     self.logger.debug(f"{ticker}: Current candle makes new day high - ${current_candle.high} vs previous ${high_of_day}")
-        #     all_conditions_met = False
-        # if high_of_day and current_candle.high >= high_close_of_day:
-        #     self.logger.debug(f"{ticker}: Current candle makes new day high - ${current_candle.high} vs previous ${high_close_of_day}")
-        #     all_conditions_met = False
 
-        # if round(current_candle.close,2) < day_open + 0.02:
-        #     if higher_high_check == False:
-        #         conditions_bag.append(f"FAIL: Close less than day open ({current_candle.close} vs {day_open + 0.02})")
-        #         all_conditions_met = False
-        of_analysis_result = None
-        # ofa = OrderFlowAnalyzer()
+
         ofa = EnhancedOrderFlowAnalyzer()
         of_analysis_result = ofa.analyze_order_flow_pattern(candles_15min)
 
@@ -553,46 +548,13 @@ class ScannerService:
             all_conditions_met = False
 
         projected_day_high =  max(low_of_the_day + 1.45 * daily_stats.atr, low_of_the_day + 2 * (ib_high - ib_low) + current_candle.atr)
-        excellent_signal = corr_signal in [RelativeStrengthSignal.BEST,
-                                           RelativeStrengthSignal.BETTER] and trade_score.entry_quality == EntryQuality.EXCELLENT and (
-                                   trade_score.signal_strength == SignalStrength.STRONG or high_confidence_entry == True or trade_score.confidence > 70)
-        if excellent_signal and current_time < morning_cutoff_time:
-            excellent_signal = False
-        if daily_stats and current_candle.close > low_of_the_day + 0.4 * (projected_day_high - low_of_the_day):
-            if excellent_signal == False:
-                conditions_bag.append(f"FAIL: Close above 40% of projected day range")
-                all_conditions_met = False
-            else:
-                if daily_stats and current_candle.close > low_of_the_day + 0.5 * (projected_day_high - low_of_the_day):
-                    all_conditions_met = False
+        if daily_stats and current_candle.close > low_of_the_day + 0.5 * (projected_day_high - low_of_the_day):
+            conditions_bag.append(f"FAIL: Close above 50% of projected day range")
+            all_conditions_met = False
 
-        # atr_ma = 0
-        # atr_ma_period = 25
-        # atr_values = [candle.atr for candle in candles_15min if candle.atr is not None]
-        # if len(atr_values) >= atr_ma_period:
-        #     atr_ma = np.mean(atr_values[-atr_ma_period:])
-        # else:
-        #     atr_ma = np.mean(atr_values) if atr_values else 0
-
-        # if current_candle.atr < atr_ma:
-        #     conditions_bag.append(f"FAIL: ATR below {atr_ma_period}-bar average")
-        #     all_conditions_met = False
-            # Add conditions summary to report bag
         relative_strength = False
         if vwap_relative_strength > 0.15:
             relative_strength = True
-            # conditions_bag.append(f"{ticker}: SPY bullish conditions not met")
-            # all_conditions_met = False
-        if spy_current_candle.close < spy_current_candle.vwap and excellent_signal == False and current_time > morning_cutoff_time :
-            conditions_bag.append(f"FAIL: SPY conditions not met for low confidence entry")
-            all_conditions_met = False
-        if spy_current_candle.close < spy_current_candle.vwap and daily_stats.rsi > 70 and current_time > morning_cutoff_time:
-            conditions_bag.append(f"FAIL: SPY conditions not met for overbought condition")
-            all_conditions_met = False
-
-        if spy_current_candle.close < spy_current_candle.vwap and long_candle_outside_atr:
-            conditions_bag.append(f"FAIL: SPY conditions not met for long candle outside ATR")
-            all_conditions_met = False
 
         report_bag.update({
             "a_conditions_failed": conditions_bag,
@@ -654,8 +616,6 @@ class ScannerService:
         # Position sizing calculation
         threshold = 0.01
         risk_amount = self.trade_config.risk_amount
-        if excellent_signal:
-            risk_amount = self.trade_config.risk_amount * 1.1
 
         pos_size = self.calculate_position_sizing(current_candle, current_candle.close, current_candle.low - 1 * TICK_SIZE, risk_amount)
         pos_size_check = pos_size >= self.trade_config.min_position_size
@@ -725,8 +685,7 @@ class ScannerService:
                 current_candle.zSignal is not None and current_candle.zSignal.signal_type == ZigZagSignalType.BOTTOM
                 and current_candle.close < liberal_range
                 and (current_candle.is_z_bull_bar or high_confidence_entry
-                     or (trade_score.entry_quality == EntryQuality.EXCELLENT and trade_score.confidence > 80)
-                     or (trade_score.entry_quality == EntryQuality.EXCELLENT and trade_score.confidence > 75 and strong_bullish)
+                     or (trade_score.confidence > 70 and strong_bullish)
                      ))
 
         # Add final signal analysis to report bag

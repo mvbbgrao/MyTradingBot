@@ -7,7 +7,8 @@ import statistics
 import math
 from enum import Enum
 from zoneinfo import ZoneInfo
-from services.candle_models import Candle
+from services.candle_models import Candle, ZigZagSignalType
+
 
 # ===================== Enums & DTOs =====================
 
@@ -237,7 +238,7 @@ class OFConfig:
     confidence_lookback: int = 6
     momentum_recent: int = 3
     momentum_earlier: int = 3
-    volume_profile_lookback: int = 10
+    volume_profile_lookback: int = 9
     delta_trend_lookback: int = 6
 
     # --- two-bar flag tuning ---
@@ -726,11 +727,19 @@ class OrderFlowAnalyzer:
             prior_lows  = [x.low  for x in candles[-5:-2]]
             c1, c2 = candles[-2], candles[-1]
             if prior_highs and c1.high > max(prior_highs) and c2.close < c1.low and (c2.volume or 0) >= (c1.volume or 0):
-                patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 78,
-                                 'description': 'Failed upside breakout with bearish reversal'})
+                if c2.zSignal is not None and c2.zSignal.signal_type == ZigZagSignalType.BOTTOM:
+                    patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 80,
+                                     'description': 'Failed upside breakout with bearish reversal'})
+                else:
+                    patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 78,
+                                     'description': 'Failed upside breakout with bearish reversal'})
             if prior_lows  and c1.low  < min(prior_lows)  and c2.close > c1.high and (c2.volume or 0) >= (c1.volume or 0):
-                patterns.append({'pattern': 'failed_breakout_bullish_reversal', 'confidence': 78,
-                                 'description': 'Failed downside breakout with bullish reversal'})
+                if c2.zSignal is not None and c2.zSignal.signal_type == ZigZagSignalType.TOP:
+                    patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 80,
+                                     'description': 'Failed upside breakout with bearish reversal'})
+                else:
+                    patterns.append({'pattern': 'failed_breakout_bullish_reversal', 'confidence': 78,
+                                     'description': 'Failed downside breakout with bullish reversal'})
 
         return max(patterns, key=lambda x: x['confidence']) if patterns else {'pattern': 'none', 'confidence': 0}
 
@@ -953,15 +962,15 @@ class OrderFlowAnalyzer:
         if total_volume == 0:
             return {'type': 'no_volume'}
         vwap = sum(c.close * (c.volume or 0) for c in recent) / total_volume
-        above_vwap_vol = sum(c.volume or 0 for c in recent if c.close > vwap)
-        below_vwap_vol = sum(c.volume or 0 for c in recent if c.close < vwap)
+        above_vwap_vol = sum(c.volume or 0 for c in recent if c.close > c.vwap)
+        below_vwap_vol = sum(c.volume or 0 for c in recent if c.close < c.vwap)
         ratio = above_vwap_vol / (below_vwap_vol or 1.0)
         if ratio > 1.5:
-            return {'type': 'bullish', 'ratio': ratio, 'vwap': vwap}
+            return {'type': 'bullish', 'ratio': ratio, 'vwap': candles[-1].vwap}
         elif ratio < 0.67:
-            return {'type': 'bearish', 'ratio': ratio, 'vwap': vwap}
+            return {'type': 'bearish', 'ratio': ratio, 'vwap': candles[-1].vwap}
         else:
-            return {'type': 'balanced', 'ratio': ratio, 'vwap': vwap}
+            return {'type': 'balanced', 'ratio': ratio, 'vwap': candles[-1].vwap}
 
     def _detect_order_flow_imbalance(self, candles: List[Candle], delta_field: str) -> Optional[Dict[str, Any]]:
         if len(candles) < 3:
@@ -1715,8 +1724,8 @@ class OrderFlowAnalyzer:
             'absorption': 0.20,
             'divergence': 0.15,
             'momentum': 0.20,
-            'delta_regime': 0.10,
-            'volume_profile': 0.05,
+            'delta_regime': 0.05,
+            'volume_profile': 0.1,
             'market_structure': 0.05,
         }
         wsum = sum(weights.values()) or 1.0
