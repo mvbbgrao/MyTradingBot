@@ -7,7 +7,7 @@ import statistics
 import math
 from enum import Enum
 from zoneinfo import ZoneInfo
-from services.candle_models import Candle, ZigZagSignalType
+from services.candle_models import Candle
 
 
 # ===================== Enums & DTOs =====================
@@ -18,11 +18,13 @@ class SignalStrength(Enum):
     MODERATE = 2
     STRONG = 3
 
+
 class EntryQuality(Enum):
     EXCELLENT = 3
     GOOD = 2
     FAIR = 1
     POOR = 0
+
 
 @dataclass
 class TradeScore:
@@ -672,11 +674,82 @@ class OrderFlowAnalyzer:
 
         return {'pattern': 'none', 'confidence': 0}
 
+    def _detect_inside_bar_with_context(self, candles: List[Candle]) -> Dict[str, Any]:
+        """
+        Enhanced inside bar detection with failed breakdown context
+        and bullish/bearish bias assessment.
+        """
+        if len(candles) < 4:  # Need context before the inside bar
+            return {'pattern': 'none', 'confidence': 0}
+
+        # Check for inside bar (last bar inside previous bar)
+        mother = candles[-2]
+        inside = candles[-1]
+
+        is_inside = (inside.high <= mother.high and inside.low >= mother.low)
+        if not is_inside:
+            return {'pattern': 'none', 'confidence': 0}
+
+        # Check for failed breakdown/breakout context (bar before mother)
+        if len(candles) >= 3:
+            prior = candles[-3]
+
+            # Failed breakdown: prior bar went below support but mother recovered
+            failed_breakdown = (
+                    prior.low < mother.low and  # Attempted breakdown
+                    mother.close > prior.low and  # Recovery
+                    mother.close > mother.open  # Bullish close on recovery
+            )
+
+            # Failed breakout: prior bar went above resistance but mother rejected
+            failed_breakout = (
+                    prior.high > mother.high and  # Attempted breakout
+                    mother.close < prior.high and  # Rejection
+                    mother.close < mother.open  # Bearish close on rejection
+            )
+
+            # Volume confirmation
+            vol_spike_on_failure = getattr(prior, 'vol_z_session', 0) > 1.0
+            vol_dryup_on_inside = getattr(inside, 'vol_z_session', 0) < 0.5
+
+            if failed_breakdown and vol_spike_on_failure and vol_dryup_on_inside:
+                confidence = 85
+                # Boost confidence for strong recovery
+                if mother.close > (mother.low + (mother.high - mother.low) * 0.66):
+                    confidence += 10
+
+                return {
+                    'pattern': 'inside_bar_bullish_after_spring',
+                    'confidence': min(95, confidence),
+                    'description': 'Inside bar after failed breakdown (spring action) - strong bullish signal'
+                }
+
+            elif failed_breakout and vol_spike_on_failure and vol_dryup_on_inside:
+                confidence = 85
+                # Boost confidence for strong rejection
+                if mother.close < (mother.high - (mother.high - mother.low) * 0.66):
+                    confidence += 10
+
+                return {
+                    'pattern': 'inside_bar_bearish_after_upthrust',
+                    'confidence': min(95, confidence),
+                    'description': 'Inside bar after failed breakout (upthrust) - strong bearish signal'
+                }
+
+        # Standard inside bar without special context
+        return {
+            'pattern': 'inside_bar_neutral',
+            'confidence': 60,
+            'description': 'Inside bar consolidation - await breakout direction'
+        }
     def detect_microstructure_from_fields(self, candles: List[Candle]) -> Dict[str, Any]:
         n = len(candles)
         if n < 3:
             return {'pattern': 'none', 'confidence': 0}
         patterns: List[Dict[str, Any]] = []
+        inside_bar_context = self._detect_inside_bar_with_context(candles)
+        if inside_bar_context.get('pattern') != 'none':
+            patterns.append(inside_bar_context)
         # NEW: dedicated two-bar flag detector (higher priority than generic)
         tb = self._detect_two_bar_flag(candles)
         if tb.get('pattern') != 'none':
@@ -727,19 +800,11 @@ class OrderFlowAnalyzer:
             prior_lows  = [x.low  for x in candles[-5:-2]]
             c1, c2 = candles[-2], candles[-1]
             if prior_highs and c1.high > max(prior_highs) and c2.close < c1.low and (c2.volume or 0) >= (c1.volume or 0):
-                if c2.zSignal is not None and c2.zSignal.signal_type == ZigZagSignalType.BOTTOM:
-                    patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 80,
-                                     'description': 'Failed upside breakout with bearish reversal'})
-                else:
-                    patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 78,
-                                     'description': 'Failed upside breakout with bearish reversal'})
+                patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 80,
+                                 'description': 'Failed upside breakout with bearish reversal'})
             if prior_lows  and c1.low  < min(prior_lows)  and c2.close > c1.high and (c2.volume or 0) >= (c1.volume or 0):
-                if c2.zSignal is not None and c2.zSignal.signal_type == ZigZagSignalType.TOP:
-                    patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 80,
-                                     'description': 'Failed upside breakout with bearish reversal'})
-                else:
-                    patterns.append({'pattern': 'failed_breakout_bullish_reversal', 'confidence': 78,
-                                     'description': 'Failed downside breakout with bullish reversal'})
+                patterns.append({'pattern': 'failed_breakout_bullish_reversal', 'confidence': 80,
+                                 'description': 'Failed downside breakout with bullish reversal'})
 
         return max(patterns, key=lambda x: x['confidence']) if patterns else {'pattern': 'none', 'confidence': 0}
 
@@ -835,7 +900,7 @@ class OrderFlowAnalyzer:
     def _identify_trend(self, candles: List[Candle]) -> str:
         if len(candles) < 3:
             return 'unknown'
-        closes = [c.close for c in candles]
+        closes = [c.close for c in candles[-8:]] if len(candles) >= 8 else [c.close for c in candles]
         slope = self._linreg_slope(closes)
         avg_range = sum((getattr(c, 'range', c.high - c.low)) for c in candles) / len(candles)
         normalized_slope = slope / (avg_range or 1.0)
@@ -954,10 +1019,12 @@ class OrderFlowAnalyzer:
         return self._linreg_slope(deltas)
 
     def _analyze_volume_profile(self, candles: List[Candle]) -> Dict[str, Any]:
-        look = self.cfg.volume_profile_lookback
-        if len(candles) < look:
-            return {'type': 'insufficient_data'}
-        recent = candles[-look:]
+        sim_date = datetime.now().date()
+        recent = [c for c in candles if c.timestamp.date() == sim_date]
+        # look = self.cfg.volume_profile_lookback
+        # if len(candles) < look:
+        #     return {'type': 'insufficient_data'}
+        # recent = candles[-look:]
         total_volume = sum((c.volume or 0) for c in recent)
         if total_volume == 0:
             return {'type': 'no_volume'}
@@ -1349,7 +1416,13 @@ class OrderFlowAnalyzer:
 
     def _score_microstructure_pattern(self, pattern: str, confidence: int) -> Dict[str, float]:
         conf_factor = confidence / 100.0
-        if 'microstructure_bullish' in pattern:
+        # Special handling for inside bar after spring/upthrust
+        if 'inside_bar_bullish_after_spring' in pattern:
+            # Very high long score for this specific setup
+            return {'long': 90 * conf_factor, 'short': 5}
+        elif 'inside_bar_bearish_after_upthrust' in pattern:
+            return {'long': 5, 'short': 90 * conf_factor}
+        elif 'microstructure_bullish' in pattern:
             return {'long': 85 * conf_factor, 'short': 10}
         elif 'microstructure_bearish' in pattern:
             return {'long': 10, 'short': 85 * conf_factor}
@@ -1593,6 +1666,7 @@ class OrderFlowAnalyzer:
         }
 
     def _determine_position_size(self, confidence: float, signal_strength: str, risk_metrics: Dict[str, Any]) -> str:
+
         if signal_strength == "no_signal":
             return "none"
         if signal_strength == "strong" and confidence >= 70:
@@ -1608,6 +1682,13 @@ class OrderFlowAnalyzer:
         if direction == "neutral":
             return "No entry - wait for clearer signal"
         last = candles[-1]
+        if 'inside_bar_bullish_after_spring' in str(analysis_result.pattern):
+            mother_high = candles[-2].high
+            return f"Enter on break above inside bar high {last.high:.2f} or mother bar high {mother_high:.2f}"
+        elif 'inside_bar_bearish_after_upthrust' in str(analysis_result.pattern):
+            mother_low = candles[-2].low
+            return f"Enter on break below inside bar low {last.low:.2f} or mother bar low {mother_low:.2f}"
+
         if 'reversal' in analysis_result.signal:
             return f"Wait for confirmation candle in {direction} direction"
         elif 'absorption' in analysis_result.pattern:

@@ -19,7 +19,7 @@ from services.market_correlation_analyzer import MarketCorrelationAnalyzer, Rela
 from services.order_execution_service import OrderExecutionService
 from data.position_respository import TradePositionRepository
 from data.models import TradeDirection, TradePosition
-from services.daily_stats_service import DailyStatsService
+from services.daily_stats_service import DailyStatsService, DailyStats
 from config.settings import (
     DATABASE_PATH, LAST_TRADING_DAY, TRADE_CONFIG_FILE, TICK_SIZE
 )
@@ -146,62 +146,7 @@ class ScannerService:
         if spy_current_candle.vwap_upper is None:
             spy_current_candle.vwap_upper =  spy_current_candle.vwap
             spy_current_candle.vwap_lower = spy_current_candle.vwap
-        # Add comprehensive current candle data to report bag
-        report_bag.update({
-            "entry_candle": {
-                "timestamp": current_candle.timestamp.isoformat(),
-                "open": round(current_candle.open, 2),
-                "high": round(current_candle.high, 2),
-                "low": round(current_candle.low, 2),
-                "close": round(current_candle.close, 2),
-                "volume": current_candle.volume,
-                "vwap": round(current_candle.vwap, 2) if current_candle.vwap else None,
-                "vwap_slope": round(current_candle.vwap_slope, 4) if current_candle.vwap_slope else None,
-                "ema8": round(current_candle.ema8, 2) if current_candle.ema8 else None,
-                "ema20": round(current_candle.ema20, 2) if current_candle.ema20 else None,
-                "ema39": round(current_candle.ema39, 2) if current_candle.ema39 else None,
-                "atr": round(current_candle.atr, 4) if current_candle.atr else None,
-                "supertrend": current_candle.supertrend,
-                "tsl": round(current_candle.tsl, 2) if current_candle.tsl else None,
-                # Computed properties
-                "body_size": round(current_candle.body_size, 2),
-                "range": round(current_candle.range_size, 2),
-                "is_bull_bar": current_candle.is_bull_bar,
-                "is_strong_bull_bar": current_candle.is_strong_bull_bar,
-                "is_bear_bar": current_candle.is_bear_bar,
-                "is_strong_bear_bar": current_candle.is_strong_bear_bar,
-                "is_green": current_candle.is_green,
-                "is_red": current_candle.is_red,
-                "is_upper_wick_long": current_candle.is_upper_wick_long,
-                "length_in_percentage_to_open": round(current_candle.length_in_percentage_to_open, 2),
-                # ========= Order-flow proxies (OHLCV-only) =========
-                # CLV in [-1,1]; delta_proxy = CLV * volume (Chaikin-style)
-                "CLV": round(getattr(current_candle, 'clv', 0), ),
-                "delta_proxy": round(getattr(current_candle, 'delta_proxy', 0), 0),
-                # ========= Session context (for "early in session" checks) =========
-                "cum_delta": round(getattr(current_candle, 'cum_delta_session', 0), 0),
-                "vol_mean_session": round(getattr(current_candle, 'vol_mean_session', 0), 0),
-                "vol_std_session": round(getattr(current_candle, 'vol_std_session', 0), 0),
-                "vol_z_session": round(getattr(current_candle, 'vol_z_session', 0), 1),
-                "Range_vs_ATR": round(getattr(current_candle, 'range_vs_atr', 0), 1),
-                "atr_percent_of_price": round(getattr(current_candle, 'atr_percent_of_price', 0), 2),
-                "body_frac": round(getattr(current_candle, 'body_frac', 0), 2),
-                "buying_pressure": round(getattr(current_candle, 'buying_pressure', 0), 2)
-
-            },
-            # ZigZag signal data (if present)
-            "zsignal": {
-                "present": current_candle.zSignal is not None,
-                "signal_type": current_candle.zSignal.signal_type.value if current_candle.zSignal else None,
-                "uptrend": current_candle.zSignal.uptrend if current_candle.zSignal else None,
-                "price": round(current_candle.zSignal.price, 2) if current_candle.zSignal else None,
-                "resistance": round(current_candle.zSignal.resistance,
-                                    2) if current_candle.zSignal and current_candle.zSignal.resistance else None,
-                "support": round(current_candle.zSignal.support,
-                                 2) if current_candle.zSignal and current_candle.zSignal.support else None,
-                "timestamp": current_candle.zSignal.timestamp.isoformat() if current_candle.zSignal else None
-            }
-        })
+        await self.publiush_entry_candle_stats(current_candle, report_bag)
 
         simulator = MarketCorrelationAnalyzer(skip_high_corr=True, high_corr_threshold=0.90, gate_on_abs_corr=True)
 
@@ -300,21 +245,7 @@ class ScannerService:
 
         daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY, ticker)
 
-        if daily_stats:
-            report_bag.update({
-                "daily_stats": {
-                    "date": daily_stats.date,
-                    "open": round(daily_stats.open, 2),
-                    "high": round(daily_stats.high, 2),
-                    "low": round(daily_stats.low, 2),
-                    "close": round(daily_stats.close, 2),
-                    "volume": daily_stats.volume,
-                    "vwap": round(daily_stats.vwap, 2) if daily_stats.vwap else None,
-                    "session_high": round(daily_stats.session_high, 2) if daily_stats.session_high else None,
-                    "session_low": round(daily_stats.session_low, 2) if daily_stats.session_low else None,
-                    "poc": round(daily_stats.poc, 2) if daily_stats.poc else None
-                }
-            })
+        await self.publish_daily_stats(daily_stats, report_bag)
 
         is_sitting_on_vwap = current_candle.is_sitting_on_support(current_candle.vwap)
         is_sitting_on_ema20 = current_candle.is_sitting_on_support(current_candle.ema20)
@@ -759,6 +690,81 @@ class ScannerService:
 
 
         return False
+
+    async def publish_daily_stats(self, daily_stats: DailyStats | None, report_bag: dict | dict[str, str]):
+        if daily_stats:
+            report_bag.update({
+                "daily_stats": {
+                    "date": daily_stats.date,
+                    "open": round(daily_stats.open, 2),
+                    "high": round(daily_stats.high, 2),
+                    "low": round(daily_stats.low, 2),
+                    "close": round(daily_stats.close, 2),
+                    "volume": daily_stats.volume,
+                    "vwap": round(daily_stats.vwap, 2) if daily_stats.vwap else None,
+                    "session_high": round(daily_stats.session_high, 2) if daily_stats.session_high else None,
+                    "session_low": round(daily_stats.session_low, 2) if daily_stats.session_low else None,
+                    "poc": round(daily_stats.poc, 2) if daily_stats.poc else None
+                }
+            })
+
+    async def publiush_entry_candle_stats(self, current_candle, report_bag: dict | dict[str, str]):
+        # Add comprehensive current candle data to report bag
+        report_bag.update({
+            "entry_candle": {
+                "timestamp": current_candle.timestamp.isoformat(),
+                "open": round(current_candle.open, 2),
+                "high": round(current_candle.high, 2),
+                "low": round(current_candle.low, 2),
+                "close": round(current_candle.close, 2),
+                "volume": current_candle.volume,
+                "vwap": round(current_candle.vwap, 2) if current_candle.vwap else None,
+                "vwap_slope": round(current_candle.vwap_slope, 4) if current_candle.vwap_slope else None,
+                "ema8": round(current_candle.ema8, 2) if current_candle.ema8 else None,
+                "ema20": round(current_candle.ema20, 2) if current_candle.ema20 else None,
+                "ema39": round(current_candle.ema39, 2) if current_candle.ema39 else None,
+                "atr": round(current_candle.atr, 4) if current_candle.atr else None,
+                "supertrend": current_candle.supertrend,
+                "tsl": round(current_candle.tsl, 2) if current_candle.tsl else None,
+                # Computed properties
+                "body_size": round(current_candle.body_size, 2),
+                "range": round(current_candle.range_size, 2),
+                "is_bull_bar": current_candle.is_bull_bar,
+                "is_strong_bull_bar": current_candle.is_strong_bull_bar,
+                "is_bear_bar": current_candle.is_bear_bar,
+                "is_strong_bear_bar": current_candle.is_strong_bear_bar,
+                "is_green": current_candle.is_green,
+                "is_red": current_candle.is_red,
+                "is_upper_wick_long": current_candle.is_upper_wick_long,
+                "length_in_percentage_to_open": round(current_candle.length_in_percentage_to_open, 2),
+                # ========= Order-flow proxies (OHLCV-only) =========
+                # CLV in [-1,1]; delta_proxy = CLV * volume (Chaikin-style)
+                "CLV": round(getattr(current_candle, 'clv', 0), ),
+                "delta_proxy": round(getattr(current_candle, 'delta_proxy', 0), 0),
+                # ========= Session context (for "early in session" checks) =========
+                "cum_delta": round(getattr(current_candle, 'cum_delta_session', 0), 0),
+                "vol_mean_session": round(getattr(current_candle, 'vol_mean_session', 0), 0),
+                "vol_std_session": round(getattr(current_candle, 'vol_std_session', 0), 0),
+                "vol_z_session": round(getattr(current_candle, 'vol_z_session', 0), 1),
+                "Range_vs_ATR": round(getattr(current_candle, 'range_vs_atr', 0), 1),
+                "atr_percent_of_price": round(getattr(current_candle, 'atr_percent_of_price', 0), 2),
+                "body_frac": round(getattr(current_candle, 'body_frac', 0), 2),
+                "buying_pressure": round(getattr(current_candle, 'buying_pressure', 0), 2)
+
+            },
+            # ZigZag signal data (if present)
+            "zsignal": {
+                "present": current_candle.zSignal is not None,
+                "signal_type": current_candle.zSignal.signal_type.value if current_candle.zSignal else None,
+                "uptrend": current_candle.zSignal.uptrend if current_candle.zSignal else None,
+                "price": round(current_candle.zSignal.price, 2) if current_candle.zSignal else None,
+                "resistance": round(current_candle.zSignal.resistance,
+                                    2) if current_candle.zSignal and current_candle.zSignal.resistance else None,
+                "support": round(current_candle.zSignal.support,
+                                 2) if current_candle.zSignal and current_candle.zSignal.support else None,
+                "timestamp": current_candle.zSignal.timestamp.isoformat() if current_candle.zSignal else None
+            }
+        })
 
     def stop_loss_check_long(self, price: float) -> float:
         """

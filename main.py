@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """
-Production-Grade Trading Console Application
+Production-Grade Trading Console Application with IntraDay Screener Integration
 
-A comprehensive trading system that runs as a console application with:
-- Real-time trade monitoring
-- Scheduled market scanning
-- Position management
-- Comprehensive logging and monitoring
-- Graceful shutdown handling
+Enhanced with:
+- IntraDay Screener Service that downloads every 14 minutes
+- Automatic ticker list management with backups
+- Custom cleanup capabilities
 """
 
 import asyncio
@@ -18,7 +16,7 @@ from time import time as time_func, sleep
 import threading
 from datetime import datetime, timedelta, time
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Set
 import pytz
 from concurrent.futures import ThreadPoolExecutor
 
@@ -27,6 +25,7 @@ from services.trade_monitor import TradeMonitor
 from services.scanner_service import ScannerService
 from services.order_execution_service import OrderExecutionService
 from services.candlestick_bars_service import CandleStickBarService
+from services.intraday_screener_service import IntraDayScreenerService  # NEW IMPORT
 from data.models import TradeDirection, ExitReason
 from data.position_respository import TradePositionRepository
 
@@ -40,7 +39,8 @@ class TradingConsoleApplication:
     """
     Main trading console application managing all services and lifecycle.
 
-    Features:
+    Enhanced Features:
+    - IntraDay Screener Service for automatic ticker updates every 14 minutes
     - Trade monitoring with real-time position tracking
     - Market scanning on scheduled intervals
     - Position management and reporting
@@ -147,6 +147,13 @@ class TradingConsoleApplication:
                 order_execution_service=self.order_execution_service
             )
 
+            # NEW: Initialize IntraDay Screener Service
+            self.intraday_screener_service = IntraDayScreenerService(
+                ticker_file_path=TICKERS_FILE,
+                logger=self.logger
+            )
+            self.logger.info("✓ IntraDay Screener Service initialized")
+
             self.logger.info("All trading services initialized successfully")
 
         except Exception as e:
@@ -233,6 +240,11 @@ class TradingConsoleApplication:
             await self.trade_monitor.start_monitoring()
             self.logger.info("✓ Trade monitor started")
 
+            # NEW: Start IntraDay screener service
+            await self.intraday_screener_service.initialize()
+            await self.intraday_screener_service.start()
+            self.logger.info("✓ IntraDay Screener Service started")
+
             # Start scanner task
             self.scanner_task = asyncio.create_task(self._scanner_loop())
             self.logger.info("✓ Scanner service started")
@@ -270,6 +282,11 @@ class TradingConsoleApplication:
                     pass
             self.logger.info("✓ Scanner service stopped")
 
+            # NEW: Stop IntraDay screener service
+            if self.intraday_screener_service:
+                await self.intraday_screener_service.stop()
+            self.logger.info("✓ IntraDay Screener Service stopped")
+
             # Stop trade monitor
             await self.trade_monitor.stop_monitoring()
             self.logger.info("✓ Trade monitor stopped")
@@ -301,21 +318,19 @@ class TradingConsoleApplication:
         else:
             self.logger.warning(f"Next scan time is in the past: {next_scan_time}, recalculating...")
             await asyncio.sleep(1)  # Brief pause before recalculating
+
     async def _scanner_loop(self):
         """Background scanner loop with market hours awareness."""
         self.logger.info("Scanner loop started")
 
         while not self.shutdown_event.is_set():
             try:
-                # Force a scan NOW
-                # await self.scanner_service.scan_all_tickers()
                 # Wait for the next exact scan time
                 await self.wait_for_next_scan()
 
                 # Check if we should run (should always be true after waiting, but double-check)
                 if self._should_run_scan():
                     await self.scanner_service.scan_all_tickers()
-                    # await self.do_inside_bar_scan()
                 else:
                     self.logger.info("Outside trading hours after wait - this shouldn't happen")
 
@@ -326,8 +341,6 @@ class TradingConsoleApplication:
                 self.logger.error(f"Error in scanner loop: {e}")
                 # On error, wait a bit before trying to calculate next scan time
                 await asyncio.sleep(60)
-
-
 
     async def _status_reporter_loop(self):
         """Periodic status reporting loop."""
@@ -383,6 +396,15 @@ class TradingConsoleApplication:
             )
 
             self.logger.info(today_status_msg)
+
+            # NEW: Add IntraDay screener status
+            if self.intraday_screener_service:
+                screener_status = self.intraday_screener_service.get_status()
+                self.logger.info(
+                    f"📊 SCREENER STATUS - Downloads: {screener_status['download_count']} | "
+                    f"Tickers: {screener_status['current_tickers']} | "
+                    f"Next: {screener_status.get('next_download', 'N/A')}"
+                )
 
             # Log individual active positions
             if active_positions:
@@ -475,6 +497,7 @@ class TradingConsoleApplication:
             self.logger.info(f"📍 Database: {DATABASE_PATH}")
             self.logger.info(f"📊 Tickers file: {TICKERS_FILE}")
             self.logger.info(f"🔗 Webhook URL: {TRADERPOST_URL}")
+            self.logger.info("📥 IntraDay Screener: Downloads every 14 minutes")
 
             # Start event loop
             self.start_event_loop()
@@ -523,7 +546,6 @@ class TradingConsoleApplication:
             if self.loop_thread and self.loop_thread.is_alive():
                 self.loop_thread.join(timeout=5)
 
-
             self.is_running = False
             self.logger.info("✅ Application shutdown completed successfully")
 
@@ -553,7 +575,10 @@ class TradingConsoleApplication:
                         'active': self.scanner_task is not None and not self.scanner_task.done(),
                         'market_hours': self._should_run_scan(),
                         'next_scan': self._get_next_scan_time().isoformat()
-                    }
+                    },
+                    # NEW: Add IntraDay screener status
+                    'intraday_screener': self.intraday_screener_service.get_status()
+                    if self.intraday_screener_service else {}
                 },
                 'timestamp': datetime.now().isoformat()
             }

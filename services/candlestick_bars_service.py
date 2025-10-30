@@ -429,7 +429,7 @@ class CandleStickBarService:
                 ofa = OrderFlowAnalyzer()
                 candles = ofa.enrich_all_sessions(candles)
             else:
-                atr_indicator = ATRIndicator(period=14)
+                atr_indicator = ATRIndicator(period=10)
 
                 for i, candle in enumerate(candles):
                     # Calculate ATR for each candle

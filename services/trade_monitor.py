@@ -17,12 +17,15 @@ from services.alpaca_service import AlpacaService
 from data.models import TradePosition, TradeDirection, ExitReason
 from data.position_respository import TradePositionRepository
 from services.candle_models import ZigZagSignalType
+from services.enhanced_order_flow_analyzer import EnhancedOrderFlowAnalyzer
 from services.order_execution_service import OrderExecutionService
 from services.candlestick_bars_service import CandleStickBarService
 from services.daily_stats_service import DailyStatsService, DailyStats
 from config.settings import (
     EXIT_ALL_TIME, EXECUTION_TOLERANCE, BREAK_EVEN_FACTOR, DATABASE_PATH, LAST_TRADING_DAY
 )
+from services.order_flow_analyzer import EntryQuality
+
 
 class MonitoringState(Enum):
     """Enum for monitoring states."""
@@ -630,6 +633,13 @@ class TradeMonitor:
                 self.logger.debug(f"{position.symbol}: Insufficient 5-min bars for technical analysis")
                 return False
 
+            # ofa = EnhancedOrderFlowAnalyzer()
+            # ofa_result = ofa.analyze_order_flow_pattern(candles)
+            # trd_score = ofa.calculate_trade_score(candles, ofa_result)
+            #
+            # if trd_score.primary_direction == 'short' and trd_score.entry_quality in (EntryQuality.GOOD,EntryQuality.EXCELLENT) and trd_score.confidence >= 80:
+            #     return True
+
             is_exit_signal = False
 
             # Get the last two bars
@@ -668,8 +678,14 @@ class TradeMonitor:
             if not candles or len(candles) < 2:
                 self.logger.debug(f"{position.symbol}: Insufficient 5-min bars for technical analysis")
                 return False
+            ofa = EnhancedOrderFlowAnalyzer()
+            ofa_result = ofa.analyze_order_flow_pattern(candles)
+            trd_score = ofa.calculate_trade_score(candles, ofa_result)
 
-            # Get the last two bars
+            if trd_score.primary_direction == 'short' and trd_score.entry_quality in (EntryQuality.GOOD,
+                                                                                      EntryQuality.EXCELLENT) and trd_score.confidence >= 80:
+                return True
+                # Get the last two bars
             current_bar = candles[-1]
             prev_bar = candles[-2]
 
