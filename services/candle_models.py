@@ -162,6 +162,46 @@ class Candle:
             volume_ok = self.volume >= avg_volume
 
         return (body_ratio >= body_threshold) and (close_position >= close_threshold) and volume_ok
+
+    @property
+    def is_z_bear_bar(self) -> bool:
+        """
+        Determine if a candle is a strong bear bar.
+
+        Args:
+            avg_volume (float, optional): Average volume (to compare relative strength).
+            body_threshold (float): Minimum ratio of body size to total range (default 0.5 = 50%).
+            close_threshold (float): Maximum ratio of close location within range (default 0.5 = 50%).
+
+        Returns:
+            bool: True if candle qualifies as a strong bear bar, else False.
+        """
+        avg_volume = None
+        body_threshold = 0.5
+        close_threshold = 0.5
+
+        # Avoid division by zero
+        if self.high == self.low:
+            return False
+
+        # Candle characteristics
+        body = self.open - self.close  # For bear bar, open should be higher than close
+        total_range = self.high - self.low
+
+        # If candle closed higher than opened, not bearish
+        if body <= 0:
+            return False
+
+        body_ratio = body / total_range
+        close_position = (self.close - self.low) / total_range  # 0 = low, 1 = high
+
+        # Volume check (if provided)
+        volume_ok = True
+        if self.volume is not None and avg_volume is not None:
+            volume_ok = self.volume >= avg_volume
+
+        # For bear bar: body should be large AND close should be near the low
+        return (body_ratio >= body_threshold) and (close_position <= close_threshold) and volume_ok
     # @property
     # def is_bull_bar(self) -> bool:
     #     return self.close > self.open and self.body_size > self.range_size * 0.5

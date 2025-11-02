@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Dict, Optional, Tuple
 from enum import Enum
-
+from services.candle_models import ZigZagSignalType
 # Import the base OrderFlowAnalyzer and related classes
 # Note: In production, this would be imported from the actual module
 from services.order_flow_analyzer import (
@@ -188,8 +188,12 @@ class SimplifiedCandlestickAnalyzer:
                 c3.close < (c1.open + c1.close) / 2):
             return PatternType.EVENING_STAR, CandlePattern.STRONG_BEARISH
 
-        return PatternType.NONE, CandlePattern.NEUTRAL
+        if c3.close > c3.open and c3.zSignal is not None and c3.zSignal.signal_type == ZigZagSignalType.BOTTOM and c3.is_z_bull_bar:
+            return PatternType.Z_BOTTOM, CandlePattern.STRONG_BULLISH
 
+        if c3.close < c3.open and c3.zSignal is not None and c3.zSignal.signal_type == ZigZagSignalType.TOP and c3.is_z_bear_bar:
+            return PatternType.Z_TOP, CandlePattern.STRONG_BEARISH
+        return PatternType.NONE, CandlePattern.NEUTRAL
 
 class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
     """

@@ -58,6 +58,8 @@ class PatternType(Enum):
     INSIDE_BAR = "Inside Bar"
     THREE_WHITE_SOLDIERS = "Three White Soldiers"
     THREE_BLACK_CROWS = "Three Black Crows"
+    Z_BOTTOM = "ZigZal Bottom"
+    Z_TOP = "ZigZag Top"
     # Supply/Demand patterns
     DEMAND_ZONE = "Demand Zone"
     SUPPLY_ZONE = "Supply Zone"

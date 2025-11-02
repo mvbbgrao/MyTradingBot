@@ -410,7 +410,8 @@ class CandleStickBarService:
         zInd.calculate(symbol, candles)
 
         # Initialize ATR indicator
-
+        ofa = OrderFlowAnalyzer()
+        candles = ofa.enrich_all_sessions(candles)
         supertrend_indicator = SuperTrendIndicator()
         try:
             if timeframe == "15min":
@@ -426,8 +427,7 @@ class CandleStickBarService:
                 # Fill Supertrend values onto candles
                 candles = supertrend_indicator.calculate(candles, atr_length=6, factor=0.55, ma_length=9, ma_kind="ema",
                                                          backfill_initial=True)
-                ofa = OrderFlowAnalyzer()
-                candles = ofa.enrich_all_sessions(candles)
+
             else:
                 atr_indicator = ATRIndicator(period=10)
 
@@ -439,7 +439,7 @@ class CandleStickBarService:
                     # Add ATR to candle
                     candle.atr = atr_value
 
-                candles = supertrend_indicator.calculate(candles, atr_length=20, factor=1.25, ma_length=8,
+                candles = supertrend_indicator.calculate(candles, atr_length=18, factor=1.25, ma_length=8,
                                                          ma_kind="ema", backfill_initial=True)
 
 
