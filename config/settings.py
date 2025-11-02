@@ -26,7 +26,7 @@ EXIT_ALL_TIME = "12:55"  # PST Time to exit all positions
 # ZigZag Indicator Configuration
 ZIGZAG_PERCENTAGE = 5.0  # 5% minimum price movement
 ZIGZAG_LOOKBACK = 20     # Number of periods to look back
-LAST_TRADING_DAY = "2025-10-29"
+LAST_TRADING_DAY = "2025-10-30"
 
 # Position Management
 MAX_POSITION_SIZE = 1200  # Maximum shares per position

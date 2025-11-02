@@ -526,153 +526,251 @@ class OrderFlowAnalyzer:
 
     def _detect_two_bar_flag(self, candles: List[Candle]) -> Dict[str, any]:
         """
-        High-quality 2-bull-bar (and 2-bear-bar) flag detection on the last 3 bars:
-        A (impulse), B (pullback), C (breakout).
+        Two bull bar continuation pattern detection.
+        Looks for two consecutive strong bullish bars with good volume.
         Returns {pattern, side, confidence, description} or {'pattern':'none', 'confidence':0}.
         """
-        if len(candles) < 3:
+        if len(candles) < 2:
             return {'pattern': 'none', 'confidence': 0}
 
-        A, B, C = candles[-3], candles[-2], candles[-1]
-        # Precomputed enrich fields expected: body_frac, range, vol_z_session (or vol_z), etc.
+        # Get the last two bars
+        bar1 = candles[-2]  # First bull bar
+        bar2 = candles[-1]  # Second bull bar (the strong continuation)
+
+        # Helper to get volume z-score
         get_vz = lambda x: getattr(x, 'vol_z_session', getattr(x, 'vol_z', 0.0)) or 0.0
 
-        # Quick geometry
-        A_body = abs(A.close - A.open)
-        B_body = abs(B.close - B.open)
-        C_body = abs(C.close - C.open)
-        A_range = max(getattr(A, 'range', A.high - A.low), 1e-9)
-        B_range = max(getattr(B, 'range', B.high - B.low), 1e-9)
-        C_range = max(getattr(C, 'range', C.high - C.low), 1e-9)
+        # Calculate body and range metrics
+        bar1_body = abs(bar1.close - bar1.open)
+        bar2_body = abs(bar2.close - bar2.open)
+        bar1_range = max(bar1.high - bar1.low, 1e-9)
+        bar2_range = max(bar2.high - bar2.low, 1e-9)
 
-        A_bf = getattr(A, 'body_frac', A_body / A_range)
-        B_bf = getattr(B, 'body_frac', B_body / B_range)
-        C_bf = getattr(C, 'body_frac', C_body / C_range)
+        # Body fractions (how much of the range is body)
+        bar1_bf = bar1_body / bar1_range
+        bar2_bf = bar2_body / bar2_range
 
         # Volume z-scores
-        A_vz = get_vz(A);
-        B_vz = get_vz(B);
-        C_vz = get_vz(C)
+        bar1_vz = get_vz(bar1)
+        bar2_vz = get_vz(bar2)
 
         cfg = self.cfg
 
-        # -------- Bullish two-bar flag conditions --------
-        is_A_bull = A.close > A.open
-        is_C_bull = C.close > C.open
+        # -------- Bullish two-bar continuation conditions --------
 
-        bull_break = (
-                is_A_bull and is_C_bull
-                and A_bf >= cfg.flag_min_body_frac
-                and C_bf >= cfg.flag_breakout_min_body
-                and C.close > max(A.high, B.high)  # true breakout
-        )
+        # Both bars must be bullish
+        is_bar1_bull = bar1.close > bar1.open
+        is_bar2_bull = bar2.close > bar2.open
 
-        # B: shallow pullback, small body, mild down slope
-        # retrace depth: how deep B went vs A's body (use low)
-        if A_body > 0:
-            retrace_depth = (A.close - B.low) / A_body  # 0..>1; larger is shallower. We want not too deep.
-            # But above formula increases when B.low is high; invert a bit:
-            retrace_ratio = 1.0 - min(1.0, max(0.0, (B.low - min(A.open, A.close)) / max(A_body, 1e-9)))
-        else:
-            retrace_ratio = 1.0
+        if not (is_bar1_bull and is_bar2_bull):
+            return {'pattern': 'none', 'confidence': 0}
 
-        # slope: B close relative to A range (prefer small downward drift)
-        pullback_slope = (B.close - A.close) / A_range  # negative is downward; we want modestly negative
-        bull_quality = False
-        if bull_break:
-            bull_quality = (
-                    B_body <= cfg.flag_pullback_max_body * A_body and
-                    retrace_ratio <= cfg.flag_pullback_max_retrace and
-                    pullback_slope >= -cfg.flag_pullback_slope_max  # not too steep down
-            )
+        # Bar 2 should close above bar 1's high (continuation/breakout)
+        breakout = bar2.close > bar1.high
 
-        # Volume pattern: expand (A), dry up (B), re-expand (C)
-        bull_volume_ok = (
-                    A_vz >= cfg.flag_vol_spike_z and B_vz <= cfg.flag_vol_dryup_z and C_vz >= cfg.flag_breakout_reexpansion_z)
+        # Both bars should have strong bodies (>60% of range by default)
+        min_body_frac = getattr(cfg, 'flag_min_body_frac', 0.6)
+        strong_bodies = bar1_bf >= min_body_frac and bar2_bf >= min_body_frac
 
-        # Breakout close near high
-        C_close_loc = (C.close - C.low) / C_range
-        bull_close_ok = C_close_loc >= (1.0 - cfg.flag_breakout_close_pct)
+        # Bar 2 should be at least as strong as bar 1 (similar or larger body)
+        bar2_strength = bar2_body >= bar1_body * 0.8  # Allow bar2 to be slightly smaller
 
-        is_bull_flag = bull_break and bull_quality and bull_volume_ok and bull_close_ok
+        # Volume should be elevated on both bars, especially bar 2
+        min_vol_z = getattr(cfg, 'flag_vol_spike_z', 1.0)
+        good_volume = bar1_vz >= min_vol_z * 0.7 and bar2_vz >= min_vol_z
 
-        # -------- Bearish mirror --------
-        is_A_bear = A.close < A.open
-        is_C_bear = C.close < C.open
+        # Bar 2 should close near its high (strong close)
+        bar2_close_location = (bar2.close - bar2.low) / bar2_range
+        strong_close = bar2_close_location >= 0.8  # Close in top 20% of range
 
-        bear_break = (
-                is_A_bear and is_C_bear
-                and A_bf >= cfg.flag_min_body_frac
-                and C_bf >= cfg.flag_breakout_min_body
-                and C.close < min(A.low, B.low)
-        )
+        # Calculate confidence based on criteria met
+        confidence = 0.0
+        criteria_met = 0
+        total_criteria = 5
 
-        if A_body > 0:
-            retrace_ratio_bear = 1.0 - min(1.0, max(0.0, (max(A.open, A.close) - B.high) / max(A_body, 1e-9)))
-        else:
-            retrace_ratio_bear = 1.0
+        if breakout:
+            criteria_met += 1
+            confidence += 30
+        if strong_bodies:
+            criteria_met += 1
+            confidence += 10
+        if bar2_strength:
+            criteria_met += 1
+            confidence += 25
+        if good_volume:
+            criteria_met += 1
+            confidence += 10
+        if strong_close:
+            criteria_met += 1
+            confidence += 25
 
-        pullback_slope_bear = (B.close - A.close) / A_range  # expect modestly positive (upward) slope
-        bear_quality = False
-        if bear_break:
-            bear_quality = (
-                    B_body <= cfg.flag_pullback_max_body * A_body and
-                    retrace_ratio_bear <= cfg.flag_pullback_max_retrace and
-                    pullback_slope_bear <= cfg.flag_pullback_slope_max
-            )
+        # Pattern is valid if we meet at least 3 out of 5 criteria
+        is_bull_flag = criteria_met >= 3
 
-        C_close_loc_bear = (C.high - C.close) / C_range
-        bear_close_ok = C_close_loc_bear >= (1.0 - cfg.flag_breakout_close_pct)
-        bear_volume_ok = (
-                    A_vz <= -cfg.flag_vol_spike_z and B_vz >= -cfg.flag_vol_dryup_z and C_vz <= -cfg.flag_breakout_reexpansion_z)
-
-        is_bear_flag = bear_break and bear_quality and bear_volume_ok and bear_close_ok
-
-        # -------- Confidence score (shared logic) --------
-        def score_flag(is_flag: bool, A_bf: float, C_bf: float, B_body: float, A_body: float,
-                       volA: float, volB: float, volC: float, close_loc_ok: bool) -> int:
-            if not is_flag:
-                return 0
-            score = 0.0
-            # body dominance
-            score += 20.0 * min(1.0, max(0.0, (A_bf - 0.5) / 0.5))
-            score += 25.0 * min(1.0, max(0.0, (C_bf - 0.45) / 0.55))
-            # small pullback body
-            if A_body > 0:
-                score += 15.0 * min(1.0,
-                                    max(0.0, (1.0 - (B_body / (A_body * (self.cfg.flag_pullback_max_body or 1.0))))))
-            # volume pattern
-            score += 20.0 * min(1.0, max(0.0, (volA - self.cfg.flag_vol_spike_z + 1.0) / 2.0))
-            score += 10.0 * min(1.0, max(0.0, (self.cfg.flag_vol_dryup_z - volB + 1.0) / 2.0))
-            score += 15.0 * min(1.0, max(0.0, (volC - self.cfg.flag_breakout_reexpansion_z + 1.0) / 2.0))
-            # close location
-            if close_loc_ok:
-                score += 15.0
-            # session boost
-            if getattr(candles[-1], 'in_rth', False):
-                score += 5.0
-            # clamp
-            return int(min(100.0, max(0.0, score)))
+        # -------- Return results --------
 
         if is_bull_flag:
-            conf = score_flag(True, A_bf, C_bf, B_body, A_body, A_vz, B_vz, C_vz, bull_close_ok)
             return {
-                'pattern': 'two_bar_bull_flag',
+                'pattern': 'two_bar_bull_continuation',
                 'side': 'bull',
-                'confidence': max(80, conf),
-                'description': 'Two-bar bull flag: expand → dry-up → re-expand with clean breakout'
+                'confidence': confidence,
+                'description': f'Two consecutive bull bars with {criteria_met}/5 criteria met'
             }
 
-        if is_bear_flag:
-            conf = score_flag(True, A_bf, C_bf, B_body, A_body, -A_vz, -B_vz, -C_vz, bear_close_ok)
-            return {
-                'pattern': 'two_bar_bear_flag',
-                'side': 'bear',
-                'confidence': max(80, conf),
-                'description': 'Two-bar bear flag: expand → dry-up → re-expand with clean breakdown'
-            }
+        # You can add bearish two-bar continuation here if needed
+        # (similar logic but inverted for bearish bars)
 
         return {'pattern': 'none', 'confidence': 0}
+
+    # def _detect_two_bar_flag(self, candles: List[Candle]) -> Dict[str, any]:
+    #     """
+    #     High-quality 2-bull-bar (and 2-bear-bar) flag detection on the last 3 bars:
+    #     A (impulse), B (pullback), C (breakout).
+    #     Returns {pattern, side, confidence, description} or {'pattern':'none', 'confidence':0}.
+    #     """
+    #     if len(candles) < 3:
+    #         return {'pattern': 'none', 'confidence': 0}
+    #
+    #     A, B, C = candles[-3], candles[-2], candles[-1]
+    #     # Precomputed enrich fields expected: body_frac, range, vol_z_session (or vol_z), etc.
+    #     get_vz = lambda x: getattr(x, 'vol_z_session', getattr(x, 'vol_z', 0.0)) or 0.0
+    #
+    #     # Quick geometry
+    #     A_body = abs(A.close - A.open)
+    #     B_body = abs(B.close - B.open)
+    #     C_body = abs(C.close - C.open)
+    #     A_range = max(getattr(A, 'range', A.high - A.low), 1e-9)
+    #     B_range = max(getattr(B, 'range', B.high - B.low), 1e-9)
+    #     C_range = max(getattr(C, 'range', C.high - C.low), 1e-9)
+    #
+    #     A_bf = getattr(A, 'body_frac', A_body / A_range)
+    #     B_bf = getattr(B, 'body_frac', B_body / B_range)
+    #     C_bf = getattr(C, 'body_frac', C_body / C_range)
+    #
+    #     # Volume z-scores
+    #     A_vz = get_vz(A);
+    #     B_vz = get_vz(B);
+    #     C_vz = get_vz(C)
+    #
+    #     cfg = self.cfg
+    #
+    #     # -------- Bullish two-bar flag conditions --------
+    #     is_A_bull = A.close > A.open
+    #     is_C_bull = C.close > C.open
+    #
+    #     bull_break = (
+    #             is_A_bull and is_C_bull
+    #             and A_bf >= cfg.flag_min_body_frac
+    #             and C_bf >= cfg.flag_breakout_min_body
+    #             and C.close > max(A.high, B.high)  # true breakout
+    #     )
+    #
+    #     # B: shallow pullback, small body, mild down slope
+    #     # retrace depth: how deep B went vs A's body (use low)
+    #     if A_body > 0:
+    #         retrace_depth = (A.close - B.low) / A_body  # 0..>1; larger is shallower. We want not too deep.
+    #         # But above formula increases when B.low is high; invert a bit:
+    #         retrace_ratio = 1.0 - min(1.0, max(0.0, (B.low - min(A.open, A.close)) / max(A_body, 1e-9)))
+    #     else:
+    #         retrace_ratio = 1.0
+    #
+    #     # slope: B close relative to A range (prefer small downward drift)
+    #     pullback_slope = (B.close - A.close) / A_range  # negative is downward; we want modestly negative
+    #     bull_quality = False
+    #     if bull_break:
+    #         bull_quality = (
+    #                 B_body <= cfg.flag_pullback_max_body * A_body and
+    #                 retrace_ratio <= cfg.flag_pullback_max_retrace and
+    #                 pullback_slope >= -cfg.flag_pullback_slope_max  # not too steep down
+    #         )
+    #
+    #     # Volume pattern: expand (A), dry up (B), re-expand (C)
+    #     bull_volume_ok = (
+    #                 A_vz >= cfg.flag_vol_spike_z and B_vz <= cfg.flag_vol_dryup_z and C_vz >= cfg.flag_breakout_reexpansion_z)
+    #
+    #     # Breakout close near high
+    #     C_close_loc = (C.close - C.low) / C_range
+    #     bull_close_ok = C_close_loc >= (1.0 - cfg.flag_breakout_close_pct)
+    #
+    #     is_bull_flag = bull_break and bull_quality and bull_volume_ok and bull_close_ok
+    #
+    #     # -------- Bearish mirror --------
+    #     is_A_bear = A.close < A.open
+    #     is_C_bear = C.close < C.open
+    #
+    #     bear_break = (
+    #             is_A_bear and is_C_bear
+    #             and A_bf >= cfg.flag_min_body_frac
+    #             and C_bf >= cfg.flag_breakout_min_body
+    #             and C.close < min(A.low, B.low)
+    #     )
+    #
+    #     if A_body > 0:
+    #         retrace_ratio_bear = 1.0 - min(1.0, max(0.0, (max(A.open, A.close) - B.high) / max(A_body, 1e-9)))
+    #     else:
+    #         retrace_ratio_bear = 1.0
+    #
+    #     pullback_slope_bear = (B.close - A.close) / A_range  # expect modestly positive (upward) slope
+    #     bear_quality = False
+    #     if bear_break:
+    #         bear_quality = (
+    #                 B_body <= cfg.flag_pullback_max_body * A_body and
+    #                 retrace_ratio_bear <= cfg.flag_pullback_max_retrace and
+    #                 pullback_slope_bear <= cfg.flag_pullback_slope_max
+    #         )
+    #
+    #     C_close_loc_bear = (C.high - C.close) / C_range
+    #     bear_close_ok = C_close_loc_bear >= (1.0 - cfg.flag_breakout_close_pct)
+    #     bear_volume_ok = (
+    #                 A_vz <= -cfg.flag_vol_spike_z and B_vz >= -cfg.flag_vol_dryup_z and C_vz <= -cfg.flag_breakout_reexpansion_z)
+    #
+    #     is_bear_flag = bear_break and bear_quality and bear_volume_ok and bear_close_ok
+    #
+    #     # -------- Confidence score (shared logic) --------
+    #     def score_flag(is_flag: bool, A_bf: float, C_bf: float, B_body: float, A_body: float,
+    #                    volA: float, volB: float, volC: float, close_loc_ok: bool) -> int:
+    #         if not is_flag:
+    #             return 0
+    #         score = 0.0
+    #         # body dominance
+    #         score += 20.0 * min(1.0, max(0.0, (A_bf - 0.5) / 0.5))
+    #         score += 25.0 * min(1.0, max(0.0, (C_bf - 0.45) / 0.55))
+    #         # small pullback body
+    #         if A_body > 0:
+    #             score += 15.0 * min(1.0,
+    #                                 max(0.0, (1.0 - (B_body / (A_body * (self.cfg.flag_pullback_max_body or 1.0))))))
+    #         # volume pattern
+    #         score += 20.0 * min(1.0, max(0.0, (volA - self.cfg.flag_vol_spike_z + 1.0) / 2.0))
+    #         score += 10.0 * min(1.0, max(0.0, (self.cfg.flag_vol_dryup_z - volB + 1.0) / 2.0))
+    #         score += 15.0 * min(1.0, max(0.0, (volC - self.cfg.flag_breakout_reexpansion_z + 1.0) / 2.0))
+    #         # close location
+    #         if close_loc_ok:
+    #             score += 15.0
+    #         # session boost
+    #         if getattr(candles[-1], 'in_rth', False):
+    #             score += 5.0
+    #         # clamp
+    #         return int(min(100.0, max(0.0, score)))
+    #
+    #     if is_bull_flag:
+    #         conf = score_flag(True, A_bf, C_bf, B_body, A_body, A_vz, B_vz, C_vz, bull_close_ok)
+    #         return {
+    #             'pattern': 'two_bar_bull_flag',
+    #             'side': 'bull',
+    #             'confidence': max(80, conf),
+    #             'description': 'Two-bar bull flag: expand → dry-up → re-expand with clean breakout'
+    #         }
+    #
+    #     if is_bear_flag:
+    #         conf = score_flag(True, A_bf, C_bf, B_body, A_body, -A_vz, -B_vz, -C_vz, bear_close_ok)
+    #         return {
+    #             'pattern': 'two_bar_bear_flag',
+    #             'side': 'bear',
+    #             'confidence': max(80, conf),
+    #             'description': 'Two-bar bear flag: expand → dry-up → re-expand with clean breakdown'
+    #         }
+    #
+    #     return {'pattern': 'none', 'confidence': 0}
 
     def _detect_inside_bar_with_context(self, candles: List[Candle]) -> Dict[str, Any]:
         """
@@ -1416,12 +1514,23 @@ class OrderFlowAnalyzer:
 
     def _score_microstructure_pattern(self, pattern: str, confidence: int) -> Dict[str, float]:
         conf_factor = confidence / 100.0
+
         # Special handling for inside bar after spring/upthrust
         if 'inside_bar_bullish_after_spring' in pattern:
             # Very high long score for this specific setup
             return {'long': 90 * conf_factor, 'short': 5}
         elif 'inside_bar_bearish_after_upthrust' in pattern:
             return {'long': 5, 'short': 90 * conf_factor}
+
+        # Two-bar continuation patterns (strong directional signals)
+        elif 'two_bar_bull_continuation' in pattern:
+            # Strong bullish signal - two consecutive bull bars
+            return {'long': 80 * conf_factor, 'short': 10}
+        elif 'two_bar_bear_continuation' in pattern:
+            # Strong bearish signal - two consecutive bear bars
+            return {'long': 10, 'short': 80 * conf_factor}
+
+        # General microstructure patterns
         elif 'microstructure_bullish' in pattern:
             return {'long': 85 * conf_factor, 'short': 10}
         elif 'microstructure_bearish' in pattern:
@@ -1614,28 +1723,192 @@ class OrderFlowAnalyzer:
             elif rva < 0.5: return 0.85
         return 1.0
 
-    def _calculate_trade_confidence(self, delta_confidence: float, long_score: float, short_score: float, components: Dict[str, Dict[str, float]]) -> float:
+    # def _calculate_trade_confidence(self, delta_confidence: float, long_score: float, short_score: float, components: Dict[str, Dict[str, float]]) -> float:
+    #     base_conf = delta_confidence
+    #     diff = abs(long_score - short_score)
+    #     if diff > 40: cb = 15
+    #     elif diff > 25: cb = 8
+    #     elif diff > 15: cb = 3
+    #     else: cb = -10
+    #     agreeing = sum(1 for comp in components.values()
+    #                    if (long_score > short_score and comp['long'] > comp['short']) or
+    #                       (short_score > long_score and comp['short'] > comp['long']))
+    #     if agreeing >= 6: cb += 10
+    #     elif agreeing >= 4: cb += 5
+    #     return min(100.0, max(0.0, base_conf + cb))
+    def _calculate_trade_confidence(self, delta_confidence: float, long_score: float,
+                                    short_score: float, components: Dict[str, Dict[str, float]]) -> float:
+        """
+        Calculate overall trade confidence based on multiple factors:
+        - Base delta confidence
+        - Score differential magnitude
+        - Component agreement/confluence
+        - Signal clarity
+
+        Returns confidence value between 0 and 100.
+        """
         base_conf = delta_confidence
+
+        # 1. Score Differential Bonus/Penalty
         diff = abs(long_score - short_score)
-        if diff > 40: cb = 15
-        elif diff > 25: cb = 8
-        elif diff > 15: cb = 3
-        else: cb = -10
-        agreeing = sum(1 for comp in components.values()
-                       if (long_score > short_score and comp['long'] > comp['short']) or
-                          (short_score > long_score and comp['short'] > comp['long']))
-        if agreeing >= 6: cb += 10
-        elif agreeing >= 4: cb += 5
-        return min(100.0, max(0.0, base_conf + cb))
+        max_score = max(long_score, short_score)
+
+        # Consider both absolute difference and relative strength
+        if diff > 50 and max_score > 70:
+            diff_bonus = 20  # Very strong directional bias
+        elif diff > 40 and max_score > 60:
+            diff_bonus = 15  # Strong directional bias
+        elif diff > 30 and max_score > 50:
+            diff_bonus = 10  # Clear directional bias
+        elif diff > 20:
+            diff_bonus = 5  # Moderate directional bias
+        elif diff > 15:
+            diff_bonus = 2  # Weak but present bias
+        elif diff > 10:
+            diff_bonus = 0  # Minimal bias, neutral
+        else:
+            diff_bonus = -10  # Too close to call, penalize heavily
+
+        # 2. Component Agreement Analysis
+        primary_direction = "long" if long_score > short_score else "short"
+
+        # Count strongly agreeing components (not just any agreement)
+        strong_agreements = 0
+        weak_agreements = 0
+        conflicts = 0
+
+        for name, comp in components.items():
+            comp_diff = abs(comp['long'] - comp['short'])
+
+            if comp_diff < 3:  # Component is neutral/unclear
+                continue
+
+            comp_direction = "long" if comp['long'] > comp['short'] else "short"
+
+            if comp_direction == primary_direction:
+                if comp_diff > 30:  # Strong agreement
+                    strong_agreements += 1
+                else:  # Weak agreement
+                    weak_agreements += 1
+            else:
+                if comp_diff > 30:  # Strong conflict
+                    conflicts += 2  # Weight conflicts more heavily
+                else:  # Weak conflict
+                    conflicts += 1
+
+        # Calculate agreement bonus/penalty
+        total_agreements = strong_agreements + (weak_agreements * 0.5)
+
+        if strong_agreements >= 5:
+            agreement_bonus = 15  # Exceptional confluence
+        elif strong_agreements >= 3 and conflicts <= 1:
+            agreement_bonus = 10  # Strong confluence
+        elif total_agreements >= 4 and conflicts <= 2:
+            agreement_bonus = 5  # Good confluence
+        elif total_agreements >= 2.5 and conflicts <= 3:
+            agreement_bonus = 0  # Mixed signals
+        else:
+            agreement_bonus = -10 * (1 + conflicts * 0.2)  # Penalize based on conflicts
+
+        # 3. Signal Clarity Bonus (ratio between scores)
+        if long_score > 0 and short_score > 0:
+            ratio = max_score / min(long_score, short_score)
+            if ratio > 5:
+                clarity_bonus = 10  # Very clear signal
+            elif ratio > 3:
+                clarity_bonus = 5  # Clear signal
+            elif ratio > 2:
+                clarity_bonus = 2  # Decent clarity
+            else:
+                clarity_bonus = 0  # Poor clarity
+        else:
+            clarity_bonus = 5 if max_score > 60 else 0  # One-sided signal
+
+        # 4. Calculate final confidence with weighted factors
+        total_adjustment = (
+                diff_bonus * 1.0 +  # Full weight on score differential
+                agreement_bonus * 1.2 +  # Higher weight on confluence
+                clarity_bonus * 0.8  # Lower weight on clarity
+        )
+
+        # Apply adjustments with dampening for extreme values
+        if total_adjustment > 20:
+            total_adjustment = 20 + (total_adjustment - 20) * 0.5  # Dampen large bonuses
+        elif total_adjustment < -20:
+            total_adjustment = -20 + (total_adjustment + 20) * 0.5  # Dampen large penalties
+
+        final_confidence = base_conf + total_adjustment
+
+        # Ensure reasonable bounds with some buffer
+        # Don't allow confidence above 95 unless base was already very high
+        if final_confidence > 95 and base_conf < 85:
+            final_confidence = 95
+
+        return min(100.0, max(0.0, final_confidence))
 
     def _determine_signal_strength(self, long_score: float, short_score: float, confidence: float) -> Tuple[str, str]:
+        """
+        Determine signal strength and direction based on scores and confidence.
+        Returns (strength, direction) where strength is 'no_signal', 'weak', 'moderate', 'strong', or 'very_strong'
+        and direction is 'long', 'short', or 'neutral'.
+        """
+        # Calculate the difference and ratio between scores
         diff = abs(long_score - short_score)
-        if diff < 10 or confidence < 40:
+        max_score = max(long_score, short_score)
+        min_score = min(long_score, short_score)
+
+        # Avoid division by zero
+        if min_score > 0:
+            score_ratio = max_score / min_score
+        else:
+            score_ratio = float('inf') if max_score > 0 else 1.0
+
+        # Determine if we have a signal at all
+        # No signal only if: very low confidence OR very close scores OR very low absolute scores
+        if (confidence < 30) or \
+                (diff < 10 and confidence < 50) or \
+                (diff < 5) or \
+                (max_score < 35):
             return "no_signal", "neutral"
+
+        # Determine primary direction
         primary_direction = "long" if long_score > short_score else "short"
-        if diff > 35 and confidence >= 70: strength = "strong"
-        elif diff > 20 and confidence >= 50: strength = "moderate"
-        else: strength = "weak"
+
+        # Multi-factor strength determination
+        # Consider both absolute difference, ratio, confidence, and absolute score values
+
+        # Very Strong Signal Conditions
+        if (diff > 50 and confidence >= 80 and score_ratio > 4.0) or \
+                (diff > 40 and confidence >= 85 and max_score >= 80):
+            strength = "very_strong"
+
+        # Strong Signal Conditions
+        elif (diff > 35 and confidence >= 70 and score_ratio > 3.0) or \
+                (diff > 30 and confidence >= 75 and max_score >= 70) or \
+                (diff > 25 and confidence >= 85):  # High confidence can compensate for smaller diff
+            strength = "strong"
+
+        # Moderate Signal Conditions
+        elif (diff > 25 and confidence >= 55 and score_ratio > 2.0) or \
+                (diff > 20 and confidence >= 60 and max_score >= 60) or \
+                (diff > 15 and confidence >= 70):  # High confidence with reasonable diff
+            strength = "moderate"
+
+        # Weak Signal Conditions
+        elif (diff >= 10 and confidence >= 50) or \
+                (diff >= 15 and confidence >= 40):
+            strength = "weak"
+
+        # Very weak but still valid signal
+        else:
+            strength = "weak"
+
+        # Additional check: downgrade strength if absolute scores are too low
+        if max_score < 50 and strength in ["strong", "very_strong"]:
+            strength = "moderate"
+        elif max_score < 40 and strength == "moderate":
+            strength = "weak"
+
         return strength, primary_direction
 
     def _calculate_risk_metrics_for_trade(self, candles: List[Candle], direction: str, rr_steps: Tuple[float, ...] = (1.75, 2.0, 2.5)) -> Dict[str, Any]:

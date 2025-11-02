@@ -412,7 +412,7 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
 
         # Assess entry quality
         quality_score, entry_quality = self._assess_enhanced_entry_quality(
-            signal_strength, confidence, risk_metrics['risk_reward'], candlestick_context
+            signal_strength, confidence, candlestick_context, enhanced_components
         )
 
         sig_strength = self._convert_signal_strength(signal_strength)
@@ -700,48 +700,238 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
 
     def _assess_enhanced_entry_quality(self, signal_strength: str,
                                        confidence: float,
-                                       risk_reward: float,
-                                       candlestick_context: CandlestickContext) -> Tuple[float, EntryQuality]:
-        """Assess entry quality with pattern factors"""
-        score = 0
+                                       candlestick_context: CandlestickContext,
+                                       components: Dict[str, Dict[str, float]] = None) -> Tuple[float, EntryQuality]:
 
-        # Base scoring
-        if signal_strength == "strong":
-            score += 35
-        elif signal_strength == "moderate":
-            score += 20
-        else:
-            score += 10
+        """
+        Assess entry quality based on signal characteristics and pattern confluence.
 
-        if confidence >= 70:
+        Scoring factors:
+        - Signal strength (very_strong, strong, moderate, weak)
+        - Overall confidence level
+        - Candlestick pattern type and strength
+        - Volume confirmation
+        - Component confluence and agreement
+
+        Returns: (score, EntryQuality)
+        """
+        score = 0.0
+
+        # 1. Signal Strength Scoring (0-35 points)
+        strength_scores = {
+            "very_strong": 35,
+            "strong": 28,
+            "moderate": 20,
+            "weak": 10,
+            "no_signal": 0
+        }
+        score += strength_scores.get(signal_strength, 5)
+
+        # 2. Confidence Level Scoring (0-30 points)
+        if confidence >= 85:
             score += 30
-        elif confidence >= 50:
-            score += 20
-        else:
-            score += 10
-
-        if risk_reward >= 2.5:
+        elif confidence >= 75:
             score += 25
-        elif risk_reward >= 2:
+        elif confidence >= 65:
             score += 20
-        else:
+        elif confidence >= 55:
+            score += 15
+        elif confidence >= 45:
             score += 10
-
-        # Pattern bonuses
-        if candlestick_context.confidence_score > 80:
-            score += 10
-        elif candlestick_context.confidence_score > 60:
+        elif confidence >= 35:
             score += 5
-
-        # Determine quality
-        if score >= 80:
-            return score, EntryQuality.EXCELLENT
-        elif score >= 60:
-            return score, EntryQuality.GOOD
-        elif score >= 40:
-            return score, EntryQuality.FAIR
         else:
-            return score, EntryQuality.POOR
+            score += 2
+
+        # 3. Candlestick Pattern Analysis (0-35 points)
+        if candlestick_context:
+
+            # 3a. Pattern Type Score (0-15 points)
+            # Premium reversal patterns
+            premium_patterns = {
+                PatternType.MORNING_STAR: 15,
+                PatternType.EVENING_STAR: 15,
+                PatternType.BULLISH_ENGULFING: 13,
+                PatternType.BEARISH_ENGULFING: 13,
+                PatternType.THREE_WHITE_SOLDIERS: 14,
+                PatternType.THREE_BLACK_CROWS: 14,
+            }
+
+            # Strong single-candle patterns
+            strong_patterns = {
+                PatternType.HAMMER: 10,
+                PatternType.SHOOTING_STAR: 10,
+                PatternType.MARUBOZU_BULL: 11,
+                PatternType.MARUBOZU_BEAR: 11,
+                PatternType.PIN_BAR_BULL: 10,
+                PatternType.PIN_BAR_BEAR: 10,
+            }
+
+            # Neutral/continuation patterns
+            neutral_patterns = {
+                PatternType.INSIDE_BAR: 7,
+                PatternType.DOJI: 5,
+            }
+
+            if candlestick_context.pattern_type in premium_patterns:
+                score += premium_patterns[candlestick_context.pattern_type]
+            elif candlestick_context.pattern_type in strong_patterns:
+                score += strong_patterns[candlestick_context.pattern_type]
+            elif candlestick_context.pattern_type in neutral_patterns:
+                score += neutral_patterns[candlestick_context.pattern_type]
+            elif candlestick_context.pattern_type != PatternType.NONE:
+                score += 3
+
+            # 3b. Pattern Strength Score (0-10 points)
+            pattern_strength_scores = {
+                CandlePattern.STRONG_BULLISH: 10,
+                CandlePattern.STRONG_BEARISH: 10,
+                CandlePattern.BULLISH: 7,
+                CandlePattern.BEARISH: 7,
+                CandlePattern.NEUTRAL: 3
+            }
+            score += pattern_strength_scores.get(candlestick_context.pattern_strength, 0)
+
+            # 3c. Pattern Confidence Score (0-10 points)
+            pattern_conf = candlestick_context.confidence_score
+            if pattern_conf >= 90:
+                score += 10
+            elif pattern_conf >= 80:
+                score += 8
+            elif pattern_conf >= 70:
+                score += 6
+            elif pattern_conf >= 60:
+                score += 4
+            elif pattern_conf >= 50:
+                score += 2
+
+            # 4. Volume Confirmation Bonus (0-10 points)
+            if candlestick_context.with_volume:
+                # Strong volume confirmation
+                if candlestick_context.volume_ratio >= 2.0:
+                    score += 10
+                elif candlestick_context.volume_ratio >= 1.5:
+                    score += 7
+                elif candlestick_context.volume_ratio >= 1.2:
+                    score += 5
+                elif candlestick_context.volume_ratio >= 1.0:
+                    score += 3
+
+            # 5. Pattern-Signal Alignment Bonus (0-10 points)
+            # Check if pattern direction aligns with signal
+            pattern_is_bullish = candlestick_context.pattern_strength in [
+                CandlePattern.STRONG_BULLISH, CandlePattern.BULLISH
+            ]
+            pattern_is_bearish = candlestick_context.pattern_strength in [
+                CandlePattern.STRONG_BEARISH, CandlePattern.BEARISH
+            ]
+
+            # Determine signal direction
+            signal_is_bullish = False
+            signal_is_bearish = False
+            if components:
+                long_sum = sum(c.get('long', 0) for c in components.values())
+                short_sum = sum(c.get('short', 0) for c in components.values())
+                signal_is_bullish = long_sum > short_sum
+                signal_is_bearish = short_sum > long_sum
+
+            # Award alignment bonus
+            if (pattern_is_bullish and signal_is_bullish) or \
+                    (pattern_is_bearish and signal_is_bearish):
+                if candlestick_context.pattern_strength in [CandlePattern.STRONG_BULLISH,
+                                                            CandlePattern.STRONG_BEARISH]:
+                    score += 10  # Strong pattern-signal alignment
+                else:
+                    score += 6  # Moderate pattern-signal alignment
+            elif candlestick_context.pattern_strength == CandlePattern.NEUTRAL:
+                score += 3  # Neutral patterns don't conflict
+
+        # 6. Component Confluence Bonus (0-10 points)
+        if components:
+            total_components = len(components)
+            long_sum = sum(c.get('long', 0) for c in components.values())
+            short_sum = sum(c.get('short', 0) for c in components.values())
+
+            if long_sum != short_sum:
+                primary_direction = "long" if long_sum > short_sum else "short"
+
+                # Count strong agreements
+                strong_agreements = 0
+                for comp_scores in components.values():
+                    comp_diff = abs(comp_scores.get('long', 0) - comp_scores.get('short', 0))
+                    comp_direction = "long" if comp_scores.get('long', 0) > comp_scores.get('short', 0) else "short"
+
+                    if comp_direction == primary_direction and comp_diff > 30:
+                        strong_agreements += 1
+
+                agreement_ratio = strong_agreements / max(total_components, 1)
+                if agreement_ratio >= 0.7:
+                    score += 10
+                elif agreement_ratio >= 0.5:
+                    score += 7
+                elif agreement_ratio >= 0.3:
+                    score += 4
+
+        # 7. Apply Quality Penalties
+        penalty = 0
+
+        # Penalize very low confidence
+        if confidence < 30:
+            penalty += 20
+        elif confidence < 40:
+            penalty += 10
+
+        # Penalize pattern-signal conflicts
+        if candlestick_context:
+            pattern_is_bullish = candlestick_context.pattern_strength in [
+                CandlePattern.STRONG_BULLISH, CandlePattern.BULLISH
+            ]
+            pattern_is_bearish = candlestick_context.pattern_strength in [
+                CandlePattern.STRONG_BEARISH, CandlePattern.BEARISH
+            ]
+
+            if components:
+                long_sum = sum(c.get('long', 0) for c in components.values())
+                short_sum = sum(c.get('short', 0) for c in components.values())
+                signal_is_bullish = long_sum > short_sum
+                signal_is_bearish = short_sum > long_sum
+
+                # Strong conflict penalty
+                if (pattern_is_bullish and signal_is_bearish) or \
+                        (pattern_is_bearish and signal_is_bullish):
+                    if candlestick_context.pattern_strength in [CandlePattern.STRONG_BULLISH,
+                                                                CandlePattern.STRONG_BEARISH]:
+                        penalty += 15  # Strong pattern conflicting with signal
+                    else:
+                        penalty += 8  # Moderate pattern conflicting with signal
+
+        # Penalize lack of volume confirmation on important patterns
+        if candlestick_context and candlestick_context.pattern_type in [
+            PatternType.BULLISH_ENGULFING, PatternType.BEARISH_ENGULFING,
+            PatternType.MORNING_STAR, PatternType.EVENING_STAR
+        ] and not candlestick_context.with_volume:
+            penalty += 5
+
+        # Penalize weak signal with no pattern
+        if signal_strength == "weak" and candlestick_context.pattern_type == PatternType.NONE:
+            penalty += 10
+
+        score = max(0, score - penalty)
+
+        # Determine Entry Quality based on final score (out of 100)
+        if score >= 85:
+            quality = EntryQuality.EXCELLENT
+        elif score >= 70:
+            quality = EntryQuality.GOOD
+        elif score >= 50:
+            quality = EntryQuality.FAIR
+        else:
+            quality = EntryQuality.POOR
+
+        # Cap score at 100
+        score = min(100.0, score)
+
+        return score, quality
 
     def _convert_signal_strength(self, signal_strength: str) -> SignalStrength:
         """Convert string signal strength to enum"""
