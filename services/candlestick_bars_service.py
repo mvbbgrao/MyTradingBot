@@ -70,7 +70,7 @@ class CandleStickBarService:
             bars = []
             for row in rows:
                 bars.append({
-                    'timestamp': datetime.fromisoformat(row[0]),
+                    'timestamp': pd.to_datetime(row[0], utc=True).to_pydatetime(),
                     'open': float(row[1]),
                     'high': float(row[2]),
                     'low': float(row[3]),
@@ -408,10 +408,10 @@ class CandleStickBarService:
 
         zInd = ZigZagIndicator()
         zInd.calculate(symbol, candles)
-
-        # Initialize ATR indicator
         ofa = OrderFlowAnalyzer()
         candles = ofa.enrich_all_sessions(candles)
+        # Initialize ATR indicator
+
         supertrend_indicator = SuperTrendIndicator()
         try:
             if timeframe == "15min":

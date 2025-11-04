@@ -20,6 +20,7 @@ TRADERPOST_URL = "https://webhooks.traderspost.io/trading/webhook/c2340c0c-e7eb-
 # Trading Configuration
 RISK_REWARD_RATIO = 2  # 1:1 default, configurable
 EXECUTION_TOLERANCE = 0.02  # Up to 15 cents slippage
+DO_BREAK_EVEN = False
 BREAK_EVEN_FACTOR = 1.1  # Move stop to break-even after 110% of target reached
 TICK_SIZE = 0.01  # Minimum price increment
 EXIT_ALL_TIME = "12:55"  # PST Time to exit all positions

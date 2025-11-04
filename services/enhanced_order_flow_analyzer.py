@@ -91,7 +91,7 @@ class SimplifiedCandlestickAnalyzer:
         if not candle:
             return PatternType.NONE, CandlePattern.NEUTRAL
 
-        o, h, l, c = candle.open, candle.high, candle.low, candle.close
+        o, h, l, c, vwap = candle.open, candle.high, candle.low, candle.close, candle.vwap
         body = abs(c - o)
         range_size = h - l
 
@@ -101,27 +101,79 @@ class SimplifiedCandlestickAnalyzer:
         body_ratio = body / range_size
         upper_wick = h - max(o, c)
         lower_wick = min(o, c) - l
+        # -------- Thresholds (tune per symbol/TF) --------------------------------
+        DOJI_BODY_MAX = 0.10
+        MARU_BODY_MIN = 0.85
+        MARU_WICK_MAX_FRAC = 0.08
+        HAMMER_WICK_MULT = 2.0
+        HAMMER_UPPER_MAX_FRAC = 0.30
+        STAR_WICK_MULT = 2.0
+        STAR_LOWER_MAX_FRAC = 0.30
+        PIN_WICK_MULT = 3.0
+        PIN_DOM_MULT = 2.0
+
+        # Two-bar specific
+        STRONG_BODY_MIN = 0.60  # "strong body" for momentum/engulfing
+        CONFIRM_BODY_MIN = 0.45  # confirm bar body min for engulfing cont
+        eps = 1e-8
+
+        # -------- Two-bar patterns FIRST (need prev_candle) ----------------------
+        if prev_candle is not None:
+            po, ph, pl, pc = prev_candle.open, prev_candle.high, prev_candle.low, prev_candle.close
+            prev_rng = max(ph - pl, eps)
+            prev_body = abs(pc - po)
+            prev_body_ratio = prev_body / prev_rng
+
+            is_bull_prev = pc > po
+            is_bear_prev = pc < po
+            is_bull_cur = c > o
+            is_bear_cur = c < o
+
+            # 1) BULLISH_TWO_BAR_MOMENTUM:
+            #    Two consecutive strong bull bodies; 2nd closes above 1st high.
+            if is_bull_prev and is_bull_cur \
+                    and prev_body_ratio >= STRONG_BODY_MIN and body_ratio >= STRONG_BODY_MIN \
+                    and c > ph - eps and c > vwap - eps and (c - vwap) >= 0.1 * body:
+                return PatternType.BULLISH_TWO_BAR_MOMENTUM, CandlePattern.STRONG_BULLISH
+            # 2) BEARISH_TWO_BAR_MOMENTUM: two strong bears; 2nd closes below 1st low
+            if is_bear_prev and is_bear_cur \
+                    and prev_body_ratio >= STRONG_BODY_MIN and body_ratio >= STRONG_BODY_MIN \
+                    and c < pl + eps and c < vwap + eps:
+                return PatternType.BEARISH_TWO_BAR_MOMENTUM, CandlePattern.STRONG_BEARISH
+            # 3) BULLISH_ENGULFING_CONT:
+            #   Prev red; current bull with strong body; current body engulfs prev body;
+            #   current closes above prev high (continuation context).
+            engulf_body = (o <= pc + eps) and (c >= po - eps)
+            if (
+                    is_bear_prev and is_bull_cur and body_ratio >= CONFIRM_BODY_MIN and engulf_body and c > ph - eps and c > vwap - eps and
+                    (c - vwap) >= 0.1 * body):
+                return PatternType.BULLISH_ENGULFING_CONT, CandlePattern.STRONG_BULLISH
+            # 4) BEARISH_ENGULFING_CONT: prev green; current strong bear; body engulfs; close below prev low
+            bearish_engulf_body = (o >= pc - eps) and (c <= po + eps)
+            if is_bull_prev and is_bear_cur and body_ratio >= CONFIRM_BODY_MIN \
+                    and bearish_engulf_body and c < pl + eps and c < vwap + eps:
+                return PatternType.BEARISH_ENGULFING_CONT, CandlePattern.STRONG_BEARISH
 
         # Doji - very small body
-        if body_ratio < 0.1:
+        if body_ratio < DOJI_BODY_MAX:
             return PatternType.DOJI, CandlePattern.NEUTRAL
 
         # Hammer - small body at top, long lower wick
-        if lower_wick > body * 2 and upper_wick < body * 0.3 and body_ratio < 0.4:
+        if lower_wick > body * HAMMER_WICK_MULT and upper_wick < body * HAMMER_UPPER_MAX_FRAC and body_ratio < 0.4:
             return PatternType.HAMMER, CandlePattern.BULLISH
 
         # Shooting Star - small body at bottom, long upper wick
-        if upper_wick > body * 2 and lower_wick < body * 0.3 and body_ratio < 0.4:
+        if upper_wick > body * STAR_WICK_MULT and lower_wick < body * STAR_LOWER_MAX_FRAC and body_ratio < 0.4:
             return PatternType.SHOOTING_STAR, CandlePattern.BEARISH
 
         # Pin Bars - extreme wicks
-        if upper_wick > body * 3 and upper_wick > lower_wick * 2:
+        if upper_wick > body * PIN_WICK_MULT and upper_wick > lower_wick * PIN_DOM_MULT:
             return PatternType.PIN_BAR_BEAR, CandlePattern.BEARISH
-        if lower_wick > body * 3 and lower_wick > upper_wick * 2:
+        if lower_wick > body * PIN_WICK_MULT and lower_wick > upper_wick * PIN_DOM_MULT:
             return PatternType.PIN_BAR_BULL, CandlePattern.BULLISH
 
         # Marubozu - strong body, minimal wicks
-        if body_ratio > 0.85:
+        if body_ratio > MARU_BODY_MIN:
             if c > o:
                 return PatternType.MARUBOZU_BULL, CandlePattern.STRONG_BULLISH
             else:

@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import math
 
 import talib as ta
 from typing import List, Callable, Optional, Tuple
@@ -15,13 +16,14 @@ from data.scan_report_repository import ScanReportRepository
 from services.candle_models import ZigZagSignalType, Candle
 from services.candlestick_bars_service import CandleStickBarService
 from services.enhanced_order_flow_analyzer import EnhancedOrderFlowAnalyzer
+from services.intraday_screener_service import IntraDayScreenerService
 from services.market_correlation_analyzer import MarketCorrelationAnalyzer, RelativeStrengthSignal, CandlePattern
 from services.order_execution_service import OrderExecutionService
 from data.position_respository import TradePositionRepository
 from data.models import TradeDirection, TradePosition
 from services.daily_stats_service import DailyStatsService, DailyStats
 from config.settings import (
-    DATABASE_PATH, LAST_TRADING_DAY, TRADE_CONFIG_FILE, TICK_SIZE
+    DATABASE_PATH, LAST_TRADING_DAY, TRADE_CONFIG_FILE, TICK_SIZE, TICKERS_FILE
 )
 from services.order_flow_analyzer import OrderFlowAnalyzer, SignalStrength, EntryQuality
 from dataclasses import dataclass
@@ -54,8 +56,13 @@ class ScannerService:
         self.order_execution_service = order_execution_service
         self.position_repository = TradePositionRepository()  # Initialize the repository
         self.scan_report_repository = ScanReportRepository()
-        self._repo_initialized = False
         self.logger = logging.getLogger(__name__)
+        self.screener_service = IntraDayScreenerService(
+                ticker_file_path=TICKERS_FILE,
+                logger=self.logger
+            )
+        self._repo_initialized = False
+
         self.is_running = False
         self.logger.info(f"ScannerService initialized with ticker file: {ticker_file_path}")
 
@@ -64,6 +71,7 @@ class ScannerService:
         if not self._repo_initialized:
             await self.position_repository.initialize()
             await self.scan_report_repository.initialize()  # Add this line
+            await self.screener_service.initialize()
             self._repo_initialized = True
             self.logger.info("ScannerService repositories initialized")
         self.daily_stats_service.load_stats_for_date(LAST_TRADING_DAY)
@@ -73,6 +81,8 @@ class ScannerService:
         if self._repo_initialized:
             await self.position_repository.close()
             await self.scan_report_repository.close()  # Add this line
+            await self.screener_service.cleanup()
+
             self._repo_initialized = False
             self.logger.info("ScannerService repositories closed")
     def load_tickers(self) -> List[str]:
@@ -125,576 +135,319 @@ class ScannerService:
         # return extension_percent > threshold_percent
         return True
 
-    async def check_entry_conditions(self, ticker: str, candles_15min, candles_5min, spy_candles_15min, report_bag: dict = None) -> bool:
+    async def check_entry_conditions(self, ticker: str, candles_15min, candles_5min, spy_candles_15min, report_bag: dict = None) -> Tuple[bool, float, float]:
         """Check if entry conditions are met for a ticker"""
+        do_trade_signal = False
+        stop_loss = 0.0
+        target_price = 0.0
+        pst_time = datetime.now()
         if report_bag is None:
             report_bag = {
                 "ticker": ticker,
-                "timestamp": datetime.now().isoformat()
+                "timestamp": pst_time.isoformat()
             }
 
         if not candles_15min or len(candles_15min) < 2:
             self.logger.debug(f"{ticker}: Insufficient candles ({len(candles_15min) if candles_15min else 0})")
-            return False
+            return do_trade_signal, stop_loss, target_price
         current_candle = candles_15min[-1]
         if current_candle.vwap_upper is None:
             current_candle.vwap_upper =  current_candle.vwap
             current_candle.vwap_lower = current_candle.vwap
-        prev_bar = candles_15min[-2]
-        num_day_bars = 0
-        spy_current_candle = spy_candles_15min[-1]
-        if spy_current_candle.vwap_upper is None:
-            spy_current_candle.vwap_upper =  spy_current_candle.vwap
-            spy_current_candle.vwap_lower = spy_current_candle.vwap
-        await self.publiush_entry_candle_stats(current_candle, report_bag)
 
-        simulator = MarketCorrelationAnalyzer(skip_high_corr=True, high_corr_threshold=0.90, gate_on_abs_corr=True)
+        await self.publiush_entry_candle_stats(current_candle, "z_entry_candle",report_bag)
 
-        entry_signal_on_correleation, high_confidence_entry, corr_signal, vwap_relative_strength = simulator.check_entry_conditions(
+        market_analyzer = MarketCorrelationAnalyzer(skip_high_corr=True, high_corr_threshold=0.90, gate_on_abs_corr=True)
+        entry_signal_on_correleation, high_confidence_entry, corr_signal, vwap_relative_strength = market_analyzer.check_entry_conditions(
             ticker=ticker,
             candles_15min=candles_15min,  # List of Candle objects
             spy_candles_15min=spy_candles_15min,  # List of Candle objects
             report_bag=report_bag
         )
-
-
-        zsignal_found = False
-        higher_high_check = False
-        super_trend = False
-        adx_signal = False
-        if (current_candle.zSignal is not None and current_candle.zSignal.signal_type == ZigZagSignalType.BOTTOM) or current_candle.is_strong_bull_bar:
-            zsignal_found = True
-            highs = np.array([c.high for c in candles_15min], dtype=float)
-            lows = np.array([c.low for c in candles_15min], dtype=float)
-            closes = np.array([c.close for c in candles_15min], dtype=float)
-            # Compute ADX and DI values (default period = 14)
-            adx = ta.ADX(highs, lows, closes, timeperiod=7)
-            # plus_di = ta.PLUS_DI(highs, lows, closes, timeperiod=7)
-            # minus_di = ta.MINUS_DI(highs, lows, closes, timeperiod=7)
-            adx_signal = adx[-1] > 23
-
-            report_bag.update({
-                "adx_value": adx[-1],
-                # "plus_di": plus_di[-1],
-                # "minus_di": minus_di[-1],
-                "adx_signal": adx_signal
-            })
-            super_trend = current_candle.supertrend
-            # self.logger.debug(f"{ticker}: SuperTrend is bullish lowest: {supertrend_df['Final_Lowerband'].iloc[-1]:.2f} highest: {supertrend_df['Final_Uperband'].iloc[-1]:.2f}")
-            # self.logger.debug(f"{ticker}: Candle SuperTrend : {current_candle.supertrend} TSL: {current_candle.tsl}")
-            support_level, is_broken, support_candle_index = self.find_last_support_and_check_broken(candles_15min, 26 + num_day_bars)
-
-            if support_level is not None and not is_broken:
-                # Replace the problematic line in check_entry_conditions with:
-                if (
-                        current_candle.zSignal is not None
-                        and current_candle.zSignal.support is not None
-                        and support_level is not None
-                        and current_candle.zSignal.support > support_level
-                ):
-                    higher_high_check = True
-
-            self.logger.info(f"{ticker}: ZigZag bottom signal detected")
-
-
-
-        # if num_day_bars < 3:
-        #     self.logger.debug(f"{ticker}: Not enough 15-min bars today ({num_day_bars})")
-        #     return False
-
-
-
-        prev_prev_bar = candles_15min[-3] if len(candles_15min) >= 3 else None
-        all_conditions_met = True
-        conditions_bag = []
-
-
-        if super_trend != 1:
-            conditions_bag.append(f"FAIL: SuperTrend not bullish")
-            all_conditions_met = False
-        if adx_signal != True:
-            conditions_bag.append(f"FAIL:: ADX signal not bullish")
-            all_conditions_met = False
-        proceed = (corr_signal in (RelativeStrengthSignal.GOOD, RelativeStrengthSignal.BETTER, RelativeStrengthSignal.BEST))
-
-        if not proceed:
-            conditions_bag.append(f"FAIL:: Market correlation analyzer conditions not met")
-            all_conditions_met = False
-        if vwap_relative_strength < 0:
-            conditions_bag.append(f"FAIL:: Market correlation analyzer conditions not met")
-            all_conditions_met = False
-
-        # # Find 5-min candles in the next 14 minutes
-        # candle_end_time = current_candle.timestamp + timedelta(minutes=14)
-        # future_5min_candles = [
-        #     candle for candle in candles_5min
-        #     if current_candle.timestamp <= candle.timestamp <= candle_end_time
-        # ]
-
-
-        # Log details of found candles
-        # for candle in future_5min_candles:
-        #     self.logger.debug(f"  5-min candle at {candle.timestamp}: O:{candle.open}, C:{candle.close}, "
-        #                  f"Bull: {candle.is_bull_bar}")
-
-        # last_two_bulls = future_5min_candles[-2].is_bull_bar and future_5min_candles[-1].is_bull_bar
-        #
-        # if not last_two_bulls:
-        #     conditions_bag.append(f"FAIL:: Last two 5-min candles not bullish")
-        #     # all_conditions_met = False
-
+        #test_date = datetime.strptime("2025-10-31", "%Y-%m-%d").date()
+        todays_candles_15min = [candle for candle in candles_15min if candle.timestamp.date() == pst_time.date()]
+        low_of_day = min(candle.low for candle in todays_candles_15min) if len(candles_15min) > 0 else None
+        ib_candle = todays_candles_15min[0]
+        await self.publiush_entry_candle_stats(ib_candle, "z_ib_candle", report_bag)
         daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY, ticker)
-
         await self.publish_daily_stats(daily_stats, report_bag)
 
-        is_sitting_on_vwap = current_candle.is_sitting_on_support(current_candle.vwap)
-        is_sitting_on_ema20 = current_candle.is_sitting_on_support(current_candle.ema20)
-        is_sitting_on_ema39 = current_candle.is_sitting_on_support(current_candle.ema39)
-        is_sitting_on_day_open = daily_stats and current_candle.is_sitting_on_support(daily_stats.open)
-        is_sitting_on_ib_high = daily_stats and current_candle.is_sitting_on_support(daily_stats.session_high)
-        is_sitting_on_ypoc = daily_stats and current_candle.is_sitting_on_support(daily_stats.poc)
-        is_sitting_on_yhigh = daily_stats and current_candle.is_sitting_on_support(daily_stats.high)
-        is_sitting_on_ysession_high = daily_stats and current_candle.is_sitting_on_support(daily_stats.session_high)
-        is_sitting_on_ysession_low = daily_stats and current_candle.is_sitting_on_support(daily_stats.session_low)
+        vwap_level = daily_stats.vwap
 
-        is_on_support = (is_sitting_on_vwap or is_sitting_on_ema20 or is_sitting_on_ema39 or is_sitting_on_day_open or is_sitting_on_yhigh or is_sitting_on_ib_high)
-        report_bag.update({
-            "a_sitting_on": {
-                "vwap": is_sitting_on_vwap,
-                "ema20": is_sitting_on_ema20,
-                "ema39": is_sitting_on_ema39,
-                "day_open": is_sitting_on_day_open,
-                "ib_high": is_sitting_on_ib_high,
-                "ypoc": is_sitting_on_ypoc,
-                "yhigh": is_sitting_on_yhigh,
-                "ysession_high": is_sitting_on_ysession_high,
-                "ysession_low": is_sitting_on_ysession_low
-            }
-        })
-
-
-        if current_candle.vwap_slope is not None and prev_bar.vwap_slope is not None:
-            if current_candle.vwap_slope <= 0 and current_candle.vwap_slope <= prev_bar.vwap_slope:
-                if current_candle.close < current_candle.vwap:
-                    if current_candle.volume < 3 * prev_bar.volume:
-                        conditions_bag.append(f"FAIL: Failed VWAP slope/volume check")
-                        all_conditions_met = False
-
-        if prev_bar.is_red and not prev_bar.is_weak_bear_bar and is_on_support == False:
-            if current_candle.body_size < 2.25* prev_bar.body_size:
-                conditions_bag.append(f"FAIL: Current bar body size insufficient compared to previous red bar")
-                all_conditions_met = False
-            elif daily_stats and current_candle.close < daily_stats.session_high and current_candle.volume < 1.1 *prev_bar.volume:
-                conditions_bag.append(f"FAIL: Current close below session high after red bar")
-                all_conditions_met = False
-
-
-        if not current_candle.is_bull_bar:
-            conditions_bag.append(f"FAIL: Current candle is not bull bar")
-            all_conditions_met = False
-
-        if current_candle.is_upper_wick_long:
-            conditions_bag.append(f"FAIL: Current candle has long upper wick")
-            all_conditions_met = False
-
-
-        if current_candle.close <= current_candle.ema39:
-            conditions_bag.append(f"FAIL: Close below EMA39")
-            all_conditions_met = False
-
-        if current_candle.ema20 < current_candle.ema39 and current_candle.close <= current_candle.ema39:
-            conditions_bag.append(f"FAIL: EMA20 below EMA39")
-            all_conditions_met = False
-
-        if daily_stats and current_candle.close < (daily_stats.session_low if daily_stats.poc > daily_stats.session_low + 1.1 * current_candle.atr else daily_stats.poc):
-            conditions_bag.append(f"FAIL: Close below yesterday POC")
-            all_conditions_met = False
-
-        if current_candle.close <= current_candle.vwap:
-            conditions_bag.append(f"FAIL: Close below max(EMA39, VWAP)")
-            all_conditions_met = False
-
-
-        if current_candle.range_size < 0.1:
-            conditions_bag.append(f"FAIL: Range size too small ({current_candle.range_size})")
-            all_conditions_met = False
-
-        today = current_candle.timestamp.date()
-        day_open = None
-        ib_high = None
-        ib_close = None
-        ib_low = None
-        is_first_bar_weak_bear = False
-        first_bar_z_top = False
-        market_open_time = time(13, 30)
-        ib_end_time = time(13, 45)
-
-        # self.logger.debug(f"{ticker}: Calculating day open and initial balance for {today}")
-
-        cumulative_volume = 0
-        low_of_the_day = None
-        ib_low_broken = False
-        for candle in candles_15min:
-            candle_date = candle.timestamp.date()
-            candle_time = candle.timestamp.time()
-
-            if candle_date == today:
-                if day_open is None:# works only for 15min candles
-                    day_open = candle.open
-                    ib_high = candle.high
-                    ib_low = candle.low
-                    ib_close = candle.close
-                    is_first_bar_weak_bear = candle.is_bear_bar == False
-                    first_bar_z_top = (candle.zSignal is not None and candle.zSignal.signal_type == ZigZagSignalType.TOP)
-                    # self.logger.debug(f"{ticker}: Day open: {day_open}, Initial IB high: {ib_high}")
-                cumulative_volume += candle.volume
-                if candle.close < ib_low or candle.open < ib_low:
-                    ib_low_broken = True
-                num_day_bars += 1
-                if low_of_the_day is None or candle.low < low_of_the_day:
-                    low_of_the_day = candle.low
-        is_gap_down = daily_stats and (day_open < daily_stats.close) and (
-                    abs(daily_stats.close - day_open) / daily_stats.close > 0.01)
-        is_gap_up = daily_stats and (day_open > daily_stats.close) and (
-                    abs(day_open - daily_stats.close) / daily_stats.close > 0.02)
-
-        # Add day metrics to report bag
-        report_bag.update({
-            "day_open": day_open,
-            "ib_high": ib_high,
-            "ib_low": ib_low,
-            "ib_close": ib_close
-        })
-
-        if daily_stats and daily_stats.atr:
-            normalized_ib = (ib_high - ib_low) / daily_stats.atr
-            report_bag["normalized_ib"] = round(normalized_ib, 2)
-            if normalized_ib > 0.55:
-                conditions_bag.append(f"FAIL: Initial balance too wide ({round(normalized_ib,2)} ATR)")
-                all_conditions_met = False
-        if ib_low_broken and entry_signal_on_correleation == False:
-            conditions_bag.append(f"FAIL: Initial balance low broken before entry signal")
-            all_conditions_met = False
-        if ib_low_broken and current_candle.close < ib_high:
-            conditions_bag.append(f"WARN: Initial balance low broken but price recovered below IB high")
-            all_conditions_met = False
-        last_z_top = None
-        # Find the highest price and its timestamp (excluding current candle)
-        high_of_day = None
-        # Find the highest close and its timestamp (excluding current candle)
-        high_close_of_day = None
-        for candle in candles_15min[:-1]:  # Exclude the current candle (last one)
-            candle_date = candle.timestamp.date()
-
-            if candle_date == today:
-
-                if high_of_day is None or candle.high > high_of_day:
-                    high_of_day = candle.high
-
-                if high_close_of_day is None or max(candle.close, candle.open) > high_close_of_day:
-                    high_close_of_day = max(candle.close, candle.open)
-
-                if candle.zSignal is not None and candle.zSignal.signal_type == ZigZagSignalType.TOP:
-                    last_z_top = copy.deepcopy(candle)
-
-                if last_z_top is not None and candle.close > last_z_top.open:
-                    last_z_top = None
-
-        is_double_top = False
-        if last_z_top is not None:
-            resist_low = high_close_of_day
-            if current_candle.high >= resist_low and current_candle.close < resist_low:
-                conditions_bag.append(
-                    f"WARN: Double top Scenario - ${current_candle.high} vs resistance ${resist_low})")
-                is_double_top = True
-
-        current_time = datetime.now().time()
-        morning_cutoff_time = time(6, 50)
-
-        if cumulative_volume < num_day_bars * 75000 and current_time < morning_cutoff_time:
-            conditions_bag.append(f"FAIL: Cumulative volume too low ({cumulative_volume} vs {num_day_bars * 75000})")
-            all_conditions_met = False
-        if daily_stats and current_candle.close < daily_stats.session_high and current_time < morning_cutoff_time:
-            conditions_bag.append(f"FAIL: Close below session high in the morning cut off period")
-            all_conditions_met = False
-
-        if cumulative_volume < num_day_bars * 25000:
-            conditions_bag.append(f"FAIL: Cumulative volume too low ({cumulative_volume} vs {num_day_bars * 25000})")
-            all_conditions_met = False
-
-
-
+        if len(todays_candles_15min) > 4:
+            vwap_level = max(current_candle.vwap_lower, daily_stats.vwap)
         ofa = EnhancedOrderFlowAnalyzer()
         of_analysis_result = ofa.analyze_order_flow_pattern(candles_15min)
-
-        trend_slope0 = ofa.get_trend_slope(candles_15min[-min(6, num_day_bars):])
-        # Calculate the comprehensive trade score
         trade_score = ofa.calculate_trade_score(candles_15min, of_analysis_result)
 
-        if trade_score.primary_direction != "long":
-            conditions_bag.append(f"FAIL: Trade score not bullish ({trade_score.primary_direction})")
-            all_conditions_met = False
-        if trade_score.signal_strength.value <  self.trade_config.signal_strength:
-            conditions_bag.append(f"FAIL: Trade score signal strength insufficient ({str(trade_score.signal_strength)})")
-            all_conditions_met = False
-        if trade_score.entry_quality.value < self.trade_config.entry_quality:
-            conditions_bag.append(f"FAIL: Trade score entry quality poor ({str(trade_score.entry_quality)})")
-            all_conditions_met = False
-        if trade_score.confidence < self.trade_config.confidence:
-            conditions_bag.append(f"FAIL: Trade score confidence too low ({trade_score.confidence})")
-            all_conditions_met = False
-        if trade_score.entry_quality_score < 50:
-            conditions_bag.append(f"FAIL: Trade score entry quality score too low ({trade_score.entry_quality_score})")
-            all_conditions_met = False
-
-        if num_day_bars > 2 and current_candle.vwap < (ib_high + ib_low )/2 and current_candle.close < current_candle.vwap_upper:
-            conditions_bag.append(f"FAIL: VWAP below IB Mid and close below VWAP upper band")
-            all_conditions_met = False
-
-
-        outside_of_zone = False
-
-        strong_signal = corr_signal in [RelativeStrengthSignal.BEST,
-                                        RelativeStrengthSignal.BETTER] and high_confidence_entry == True and trade_score.entry_quality in [
-                            EntryQuality.GOOD, EntryQuality.EXCELLENT]
-        is_5pct_body_above = max(0, max(current_candle.open, current_candle.close) - max(
-            min(current_candle.open, current_candle.close),
-            current_candle.ema20 + 2.23 * current_candle.atr)) >= 0.05 * current_candle.body_size
-
-        long_candle_outside_atr = current_candle.high + (
-                    current_candle.atr * 0.05) >= current_candle.ema20 + 2.23 * current_candle.atr and current_candle.close >= current_candle.ema20 + 2.23 * current_candle.atr
-        if is_5pct_body_above == True:
-            outside_of_zone = True
-        elif long_candle_outside_atr and strong_signal == False:
-            # conditions_bag.append(f"FAIL:: Outside of Entry Zone"
-            outside_of_zone = True
-            # all_conditions_met = False
-
-
-        ib1 = ib_high + (ib_high - ib_low)
-        proximity_threshold = round(0.2 * current_candle.atr, 2)
-        is_near_ib1 = abs(current_candle.close - ib1) <= proximity_threshold
-        if current_candle.close < ib1 and is_near_ib1:
-            conditions_bag.append(f"FAIL: Price action below IB1")
-            all_conditions_met = False
-
-        projected_day_high =  max(low_of_the_day + 1.45 * daily_stats.atr, low_of_the_day + 2 * (ib_high - ib_low) + current_candle.atr)
-        if daily_stats and current_candle.close > low_of_the_day + 0.5 * (projected_day_high - low_of_the_day):
-            conditions_bag.append(f"FAIL: Close above 50% of projected day range")
-            all_conditions_met = False
-
+        all_conditions_met = self.check_prereqs(current_candle, ib_candle, vwap_level, daily_stats, report_bag)
+        desired_signal_strength = self.trade_config.signal_strength
+        if len(todays_candles_15min) < 3:
+            desired_signal_strength = SignalStrength.STRONG.value
         relative_strength = False
         if vwap_relative_strength > 0.15:
             relative_strength = True
 
         report_bag.update({
-            "a_conditions_failed": conditions_bag,
             "all_conditions_met": all_conditions_met,
-            "a_outside_of_zone": outside_of_zone,
             "a_relative_strength": relative_strength,
-            "a_trend_slope": round(trend_slope0, 4) if trend_slope0 else None,
-            "of_analysis_result": of_analysis_result.to_dict() if of_analysis_result else None,
-            "recom": trade_score.to_dict() if trade_score else None
+            "z_of_analysis_result": of_analysis_result.to_dict() if of_analysis_result else None,
+            "z_recom": trade_score.to_dict() if trade_score else None
         })
+        entry_signal_found = False
+        if trade_score.primary_direction == "long":
+            if trade_score.entry_quality.value >= self.trade_config.entry_quality and trade_score.confidence >= self.trade_config.confidence and trade_score.signal_strength.value > desired_signal_strength:
+                entry, stop = self.check_entry_on_5min(candles_5min, round(current_candle.atr, 2), report_bag)
+                stop_confluence = self.check_stop_confluence(low_of_day, daily_stats.atr, ib_candle,
+                                                                  current_candle.close, stop, report_bag)
+                zone_confluence = self.check_zone_confluence(current_candle.atr, ib_candle, current_candle.close, report_bag)
+                position_confluence, pos_size = self.position_check_confluence(current_candle.close, stop, report_bag)
+                time_confluence = self.time_of_day_confluence(pst_time, report_bag)
+                if entry and stop_confluence and all_conditions_met and zone_confluence and position_confluence and time_confluence:
+                    entry_signal_found = True
+                    do_trade_signal = True
+                    stop_loss = stop - 1 * TICK_SIZE
+                    target_price = current_candle.close + (current_candle.close - stop_loss) * self.trade_config.risk_reward_ratio
+        report_bag['a_entry_signal_found'] = entry_signal_found
 
-        if all_conditions_met == False:
-            if zsignal_found:
-                self.logger.info(f"{ticker}: One or more conditions not met")
-            return False
-        else:
-            if zsignal_found:
-                # of_analysis_result = ofa.analyze_order_flow_pattern(candles_15min)
-                self.logger.info(f"{ticker}: All conditions met")
+        return do_trade_signal, stop_loss, target_price
 
-        # VWAP range check (20% threshold)
-        vwap_check = self.range_check(current_candle.open, current_candle.vwap, current_candle.close, above_mid_threshold= 20, below_mid_threshold=20)
-        vwap_upper_check = self.range_check(current_candle.open, current_candle.vwap_upper, current_candle.close, above_mid_threshold=20, below_mid_threshold=5)
+    def check_prereqs(self, current_candle, ib_candle, vwap_level: float, daily_stats: DailyStats,
+                      report_bag: dict) -> bool:
+        all_conditions_met = True
 
-        # VWAP liberal check (0% threshold)
-        vwap_check_liberal = self.range_check(current_candle.low, current_candle.vwap, current_candle.close, above_mid_threshold= 25, below_mid_threshold=0) and current_candle.is_strong_bull_bar
+        # Check if close is above vwap_level
+        close_above_vwap = current_candle.close >= vwap_level
+        report_bag['close_above_vwap'] = close_above_vwap
+        if not close_above_vwap:
+            all_conditions_met = False
 
-        # Previous bar VWAP check with strong bull bar condition
-        prev_vwap_range = self.range_check(prev_bar.open, prev_bar.vwap, prev_bar.close, above_mid_threshold= 20, below_mid_threshold=20)
-        previous_vwap_check = prev_vwap_range and current_candle.is_strong_bull_bar and prev_bar.is_upper_wick_long == False
+        if ib_candle.is_red:
+            if ib_candle.has_upper_wick_long():
+                if current_candle.close < ib_candle.high:
+                    all_conditions_met = False
+                    report_bag['ib_red_close_below_high'] = True
+            else:
+                if current_candle.close < ib_candle.open:
+                    all_conditions_met = False
+                    report_bag['ib_red_close_below_open'] = True
 
-        # EMA20 range check
-        ema20_check = self.range_check(current_candle.open, current_candle.ema20, current_candle.close, above_mid_threshold= 20, below_mid_threshold=20)
+        # Check EMA39 conditions
+        ema39_ok = self.check_ema39_conditions(current_candle)
+        report_bag['ema39_ok'] = ema39_ok
+        if not ema39_ok:
+            all_conditions_met = False
 
-        # EMA39 range check
-        ema39_check = self.range_check(current_candle.open, current_candle.ema39, current_candle.close, above_mid_threshold= 20, below_mid_threshold=20)
+        # Check daily stats and ATR-based conditions
+        if daily_stats and daily_stats.atr:
+            normalized_ib = (ib_candle.high - ib_candle.low) / daily_stats.atr
+            normalized_ib_ok = normalized_ib <= 0.75
+            report_bag['normalized_ib_ok'] = normalized_ib_ok
+            if not normalized_ib_ok:
+                all_conditions_met = False
 
-        # EMA39 liberal check
-        ema39_check_liberal = self.range_check(current_candle.low, current_candle.ema39, current_candle.close, above_mid_threshold= 20, below_mid_threshold=20)
+            daily_range_vs_atr = (daily_stats.high - daily_stats.low) / daily_stats.atr
+            daily_range_ok = daily_range_vs_atr <= 2.5
+            report_bag['daily_range_ok'] = daily_range_ok
+            if not daily_range_ok:
+                all_conditions_met = False
 
-        # Day open range check
-        open_check = self.range_check(current_candle.open, day_open, current_candle.close, above_mid_threshold= 20, below_mid_threshold=0)
+        report_bag['all_conditions_met'] = all_conditions_met
+        return all_conditions_met
 
-        # Initial balance high check with volume condition
-        ib_range_check = self.range_check(current_candle.open, ib_high, current_candle.close, above_mid_threshold= 20, below_mid_threshold=20)
-        volume_condition = current_candle.volume > 1.5 * prev_bar.volume
-        ib_high_check = ib_range_check and volume_condition and prev_bar.is_green
+    def check_ema39_conditions(self, candle : Candle) -> bool:
+        open_ = candle.open
+        close = candle.close
+        ema39 = candle.ema39
 
-        # VWAP/EMA8 crossover check
-        ema8_above_vwap = current_candle.ema8 >= current_candle.vwap
-        prev_ema8_below_vwap = prev_bar.ema8 < prev_bar.vwap
-        vwap_above_ema20 = current_candle.vwap > current_candle.ema20
-        vwap_ema8_cross = ema8_above_vwap and prev_ema8_below_vwap and vwap_above_ema20
-
-        # Stop loss check
-        # calculated_stop = self.stop_loss_check_long(current_candle.close)
-        # stop_loss_check = calculated_stop <= current_candle.low
-
-        # Position sizing calculation
-        threshold = 0.01
-        risk_amount = self.trade_config.risk_amount
-
-        pos_size = self.calculate_position_sizing(current_candle, current_candle.close, current_candle.low - 1 * TICK_SIZE, risk_amount)
-        pos_size_check = pos_size >= self.trade_config.min_position_size
-        if not pos_size_check:
-            pos_size = self.calculate_position_sizing(current_candle, current_candle.close,
-                                                      min(candles_5min[-1].low, candles_5min[-2].low) - 1 * TICK_SIZE, risk_amount)
-            pos_size_check = pos_size >= self.trade_config.min_position_size
-        yhod_rejection = daily_stats and daily_stats.high >= current_candle.close - threshold and daily_stats.high <= current_candle.high + threshold
-        ypoc_rejection = daily_stats and daily_stats.poc >= current_candle.close - threshold and daily_stats.poc <= current_candle.high + threshold
-        yvah_rejection = daily_stats and daily_stats.session_high >= current_candle.close - threshold and daily_stats.session_high <= current_candle.high + threshold
-        vwap_upper_rejection = current_candle.vwap_upper >= current_candle.close - threshold and current_candle.vwap_upper <= current_candle.high + threshold
-        yhod_check = daily_stats and self. range_check(current_candle.open, daily_stats.high, current_candle.close, above_mid_threshold= 20, below_mid_threshold=20)
-
-        # Add range check results to report bag
-        report_bag.update({
-            "range_checks": {
-                "vwap_check": vwap_check,
-                "vwap_check_liberal": vwap_check_liberal,
-                "previous_vwap_check": previous_vwap_check,
-                "ema20_check": ema20_check,
-                "ema39_check": ema39_check,
-                # "stop_loss_check": stop_loss_check,
-
-                "calculated_position_size": pos_size,
-                # "calculated_stop_loss": round(calculated_stop, 2),
-                "open_check": open_check,
-                "ib_high_check": ib_high_check,
-                "vwap_ema8_cross": vwap_ema8_cross,
-                "yhod_check": yhod_check,
-                "yhod_rejection": yhod_rejection,
-                "ypoc_rejection": ypoc_rejection,
-                "yvah_rejection": yvah_rejection,
-                # "of_analysis_result": of_analysis_result.to_dict()
-            }
-        })
-
-        # Higher High: {higher_high_check},
-        # liberal_range = ib_high + ((ib_high - ib_low))
-        # if current_time < time(16, 40) and excellent_signal:
-        #     liberal_range = ib_high + 2*((ib_high - ib_low))
-        # if current_time > time(18, 35):
-        #     liberal_range = ib_high + 0.5 * ((ib_high - ib_low))
-        ib1 = ib_high + (ib_high - ib_low)
-        liberal_range = low_of_the_day + 2 * ((ib_high - ib_low)) + current_candle.atr
-        ib1_check = self.range_check(current_candle.open, ib1, current_candle.close, above_mid_threshold=20, below_mid_threshold=0)
-        # if current_candle.is_strong_bull_bar and current_candle.close > current_candle.vwap_upper and ib1_check:
-        #     liberal_range = liberal_range + current_candle.atr
-        strong_open_signal = current_candle.is_strong_bull_bar and open_check and current_candle.close < liberal_range
-        strong_vwap_signal = current_candle.is_strong_bull_bar and vwap_check and current_candle.close < liberal_range
-        strong_vwap_upper_signal = current_candle.is_strong_bull_bar and vwap_upper_check and current_candle.close < liberal_range
-        strong_ib_signal = current_candle.is_strong_bull_bar and ib_high_check and current_candle.close < liberal_range
-        strong_ib_1_signal = current_candle.is_strong_bull_bar and ib1_check and current_candle.close < liberal_range
-        strong_yhod_signal = current_candle.is_strong_bull_bar and yhod_check and current_candle.close < liberal_range
-        strong_ema39_signal = current_candle.is_strong_bull_bar and ema39_check and current_candle.close < liberal_range
-        super_trend_breakout = current_candle.is_strong_bull_bar and current_candle.supertrend == 1 and prev_bar.supertrend == -1 and current_candle.close < liberal_range
-        strong_vwap_liberal_prev_inside_bar_signal = (current_candle.is_bull_bar and vwap_check_liberal
-                                                      and prev_bar.is_inside_bar(prev_prev_bar)
-                                                      and prev_bar.is_green
-                                                      and current_candle.close < liberal_range)
-        strong_bullish = False
-        if trade_score.candlestick_context and trade_score.candlestick_context.pattern_strength == CandlePattern.STRONG_BULLISH and trade_score.candlestick_context.with_volume:
-            strong_bullish = True
-        signal_found = ((current_candle.is_strong_bull_bar and is_on_support and current_candle.close < liberal_range)
-                        or strong_vwap_liberal_prev_inside_bar_signal or strong_vwap_signal or strong_ib_signal or strong_ib_1_signal
-                        or strong_yhod_signal or strong_ema39_signal or super_trend_breakout or strong_open_signal or strong_vwap_upper_signal)
-        z_signal_found = (
-                current_candle.zSignal is not None and current_candle.zSignal.signal_type == ZigZagSignalType.BOTTOM
-                and current_candle.close < liberal_range
-                and (current_candle.is_z_bull_bar or high_confidence_entry
-                     or (trade_score.confidence > 70 and strong_bullish)
-                     ))
-
-        # Add final signal analysis to report bag
-        report_bag.update({
-            "signals": {
-                "liberal_range": (f"liberal_range - {current_candle.close} < {liberal_range}"),
-                "prev_bar_is_bull": prev_bar.is_bull_bar if prev_bar else False,
-                "prev_bar_is_green": prev_bar.is_green if prev_bar else False,
-                "strong_vwap_liberal_prev_inside_bar_signal":strong_vwap_liberal_prev_inside_bar_signal,
-                "strong_vwap_signal": strong_vwap_signal,
-                "IB Positive": ((ib_close > day_open) or ( ib_close < day_open and is_first_bar_weak_bear ))
-            }
-        })
-
-        if current_candle.close > ib_high or (strong_bullish and current_candle.close > ib_close):
-            first_bar_z_top = False
-            is_first_bar_weak_bear = True
-        oz_cutoff_time = time(7, 16)
-        if current_time < oz_cutoff_time :
-            if outside_of_zone == True and current_candle.is_super_strong_bull_bar and self.is_price_extended(current_candle) == False :
-                threshold = current_candle.ema20 + 2.23 * current_candle.atr
-                body = abs(current_candle.close - current_candle.open)
-                outside = max(0, current_candle.close - threshold)
-                if body > 0 and (outside / body) < 0.1:
-                   # 5% of body is outside the threshold
-                    outside_of_zone = False
-        if outside_of_zone == True and current_candle.range_vs_atr < 1.2:
-            outside_of_zone = False
-        entry_signal_found = ((signal_found or z_signal_found)
-                              and is_double_top == False
-                              and not yhod_rejection
-                              and not ypoc_rejection
-                              and not yvah_rejection
-                              and not vwap_upper_rejection
-                              and first_bar_z_top == False and outside_of_zone == False
-                              and ((ib_close >= day_open) or ( ib_close < day_open and is_first_bar_weak_bear )))
-
-        report_bag.update({
-            "a_signal_found": (signal_found and (prev_bar.is_green or prev_bar.is_weak_bear_bar)),
-            "a_entry_signal_found": entry_signal_found,
-            "a_pos_size_check": pos_size_check,
-            "a_z_signal_found": z_signal_found,
-            "is_double_top": is_double_top
-        })
-        report_bag.update({
-            "entry_signal_found": {
-                "signal_found": signal_found,
-                "z_signal_found": z_signal_found,
-                "yhod_rejection": yhod_rejection,
-                "ypoc_rejection": ypoc_rejection,
-                "is_green": current_candle.is_green,
-                "is_red": current_candle.is_red,
-                "is_first_bar_weak_bear": is_first_bar_weak_bear
-            }
-        })
-        if entry_signal_found:
-
-            # if current_time < cutoff_time:
-            #     return False
-
-            if self.trade_config and self.trade_config.stop_trade:
-                if pos_size_check:
-                    report_bag.update({
-                        "a_possible_trade": f"Possible Trade - Trade execution is currently disabled via config.",
-                    })
+        # Condition 1: ema39 is between open and close
+        if min(open_, close) < ema39 < max(open_, close):
+            body_top = max(open_, close)
+            body_bottom = min(open_, close)
+            body_size = abs(close - open_)
+            if body_size == 0:
                 return False
+            body_above_ema = body_top - ema39
+            return (body_above_ema / body_size) >= 0.7
 
-            if (pos_size_check):
-                # self.logger.info(f"Entry signal generated for {ticker} at {current_candle.timestamp} @ ${current_candle.close}")
-                return True
+        # Condition 2: both open and close above ema39
+        if open_ > ema39 and close > ema39:
+            return True
 
-
+        # Otherwise, return False
         return False
+
+    def check_entry_on_5min(self, candles_5min: List[Candle], atr_15min, report_bag: dict) -> Tuple[bool, float]:
+        should_enter = False
+        stop_loss = 0.0
+        if len(candles_5min) < 3:
+            report_bag['a_entry_on_5min'] = False
+            report_bag['entry_on_5min_reason'] = 'not_enough_candles'
+            return should_enter, stop_loss
+
+        ofa_5min_1 = EnhancedOrderFlowAnalyzer()
+        result_minus2 = ofa_5min_1.analyze_order_flow_pattern(candles_5min[:-2])
+        score_minus2 = ofa_5min_1.calculate_trade_score(candles_5min[:-2], result_minus2)
+
+        ofa_5min_2 = EnhancedOrderFlowAnalyzer()
+        result_minus1 = ofa_5min_2.analyze_order_flow_pattern(candles_5min[:-1])
+        score_minus1 = ofa_5min_2.calculate_trade_score(candles_5min[:-1], result_minus1)
+
+        ofa_5min = EnhancedOrderFlowAnalyzer()
+        result_all = ofa_5min.analyze_order_flow_pattern(candles_5min)
+        score_all = ofa_5min.calculate_trade_score(candles_5min, result_all)
+        scores = [score_minus2, score_minus1, score_all]
+        if any(
+                s.entry_quality.value >= self.trade_config.entry_quality
+                and s.confidence >= self.trade_config.confidence
+                and s.signal_strength.value > self.trade_config.signal_strength
+                for s in scores
+        ):
+            should_enter = True
+        if candles_5min[-1].supertrend != 1:
+            should_enter = False
+            report_bag['a_entry_on_5min'] = False
+            report_bag['entry_on_5min_reason'] = 'super trend_is_red'
+        else:
+            report_bag['a_entry_on_5min'] = should_enter
+            report_bag[
+                'entry_on_5min_reason'] = 'entry_quality_and_signal_ok' if should_enter else 'entry_quality_or_signal_not_ok'
+
+        last_three = candles_5min[-3:]
+        low_15min = min(c.low for c in last_three)
+        entry = max(c.close for c in last_three)
+        if entry - low_15min <= 1.05 * atr_15min:
+            stop_loss = min(low_15min, entry - 1.05 * round(atr_15min,2))
+            report_bag['stop_loss_rule'] = 'low_15min'
+            report_bag['stop_loss_value'] = stop_loss
+        else:
+            stop_loss = self.get_stop_loss_from_last_three(last_three, report_bag)
+
+        return should_enter, stop_loss
+
+    def get_stop_loss_from_last_three(self, last_three: list, report_bag: dict) -> float:
+        if len(last_three) != 3:
+            report_bag['stop_loss_rule'] = 'invalid_length'
+            raise ValueError(f"Expected exactly 3 candles, got {len(last_three)}")
+
+        for c in last_three:
+            if c.zSignal and c.zSignal.signal_type == ZigZagSignalType.BOTTOM:
+                report_bag['stop_loss_rule'] = 'zigzag_bottom'
+                report_bag['stop_loss_value'] = c.low
+                return c.low
+
+        for c in reversed(last_three):
+            if c.is_strong_bull_bar is True:
+                report_bag['stop_loss_rule'] = 'strong_bull_bar'
+                report_bag['stop_loss_value'] = c.low
+                return c.low
+
+        for i in range(2, 0, -1):
+            if last_three[i].is_bull_bar and last_three[i - 1].is_bull_bar:
+                min_low = min(last_three[i].low, last_three[i - 1].low)
+                report_bag['stop_loss_rule'] = 'two_consecutive_bull_bars'
+                report_bag['stop_loss_value'] = min_low
+                return min_low
+
+        min_low = min(c.low for c in last_three)
+        report_bag['stop_loss_rule'] = 'lowest_low'
+        report_bag['stop_loss_value'] = min_low
+        return min_low
+
+    def check_stop_confluence(self, low_of_day: float,
+                              daily_atr: float,
+                              ib_candle: Candle,
+                              entry: float,
+                              stop_loss: float,
+                              report_bag: dict,
+                              F: float = 0.4,
+                              k_min: int = 2,
+                              k_max: int = 3,
+                              atr_floor_mult: float = 1.45,
+                              buffer_mode: str = "ib_frac",
+                              ib_buffer_frac: float = 0.25) -> bool:
+
+        ib_r = max(ib_candle.high - ib_candle.low, 0.0)
+        if daily_atr <= 0 or ib_r <= 0:
+            report_bag['a_stop_confluence'] = False
+            report_bag['stop_confluence_reason'] = 'invalid_atr_or_ib_range'
+            #report_bag['daily_atr'] = daily_atr
+            report_bag['ib_range'] = ib_r
+            return False
+
+        ib_floor = max(ib_r, F * daily_atr)
+        k_raw = daily_atr / ib_floor
+        k = math.floor(k_raw + 0.25)
+        k = max(k_min, min(k_max, k))
+        buffer = (ib_buffer_frac * ib_floor) if buffer_mode == "ib_frac" else 0.0
+
+        proj_high_ib = low_of_day + k * ib_floor + buffer
+        proj_high_atr = low_of_day + atr_floor_mult * daily_atr
+        projected_high = min(proj_high_ib, proj_high_atr)
+
+        target = entry + 1.75 * (entry - stop_loss)
+
+        report_bag['stop_confluence_proj_high_ib'] = proj_high_ib
+        report_bag['stop_confluence_proj_high_atr'] = proj_high_atr
+        report_bag['stop_confluence_projected_high'] = projected_high
+        report_bag['stop_confluence_target'] = target
+        # report_bag['stop_confluence_k'] = k
+        # report_bag['stop_confluence_ib_floor'] = ib_floor
+
+        if target < projected_high:
+            report_bag['a_stop_confluence'] = True
+            report_bag['stop_confluence_reason'] = 'target_below_projected_high'
+            return True
+
+        report_bag['a_stop_confluence'] = False
+        report_bag['stop_confluence_reason'] = 'target_above_projected_high'
+        return False
+
+    def check_zone_confluence(self, atr, ib_candle, close, report_bag):
+        ib_range = ib_candle.high - ib_candle.low
+        ib_1 = ib_candle.high + ib_range
+        ib_2 = ib_candle.high + 2 * ib_range
+        resistance_zone_1 = ib_1 - atr
+        resistance_zone_2 = ib_2 - atr
+
+        if resistance_zone_1 < close < (ib_1 + 0.1 * atr):
+            report_bag['a_zone_confluence'] = False
+            report_bag['zone_confluence_reason'] = 'close_in_resistance_zone_1'
+            return False
+        if close > resistance_zone_2:
+            report_bag['a_zone_confluence'] = False
+            report_bag['zone_confluence_reason'] = 'close_above_resistance_zone_2'
+            return False
+
+        report_bag['a_zone_confluence'] = True
+        return True
+    def position_check_confluence(self, entry, stop, report_bag):
+        position_size = self.trade_config.risk_amount / (entry - stop)
+        if position_size < self.trade_config.min_position_size:
+            report_bag['a_position_confluence'] = False
+            report_bag['position_confluence_reason'] = 'position_size_below_minimum'
+            report_bag['position_size'] = position_size
+            return False, position_size
+        report_bag['a_position_confluence'] = True
+        report_bag['position_size'] = position_size
+        return True, position_size
+    def time_of_day_confluence(self, pst_time, report_bag):
+        if self.trade_config.stop_trade:
+            report_bag['a_time_of_day_confluence'] = False
+            report_bag['time_of_day_reason'] = 'stop_trade_enabled'
+            return False
+        cut_off = time(12, 20)
+        if pst_time.time() >= cut_off:
+            report_bag['a_time_of_day_confluence'] = False
+            report_bag['time_of_day_reason'] = 'after_cutoff'
+            return False
+        report_bag['a_time_of_day_confluence'] = True
+        return True
 
     async def publish_daily_stats(self, daily_stats: DailyStats | None, report_bag: dict | dict[str, str]):
         if daily_stats:
             report_bag.update({
-                "daily_stats": {
+                "z_daily_stats": {
                     "date": daily_stats.date,
                     "open": round(daily_stats.open, 2),
                     "high": round(daily_stats.high, 2),
@@ -708,10 +461,10 @@ class ScannerService:
                 }
             })
 
-    async def publiush_entry_candle_stats(self, current_candle, report_bag: dict | dict[str, str]):
+    async def publiush_entry_candle_stats(self, current_candle, name, report_bag: dict | dict[str, str]):
         # Add comprehensive current candle data to report bag
         report_bag.update({
-            "entry_candle": {
+            name: {
                 "timestamp": current_candle.timestamp.isoformat(),
                 "open": round(current_candle.open, 2),
                 "high": round(current_candle.high, 2),
@@ -749,20 +502,8 @@ class ScannerService:
                 "Range_vs_ATR": round(getattr(current_candle, 'range_vs_atr', 0), 1),
                 "atr_percent_of_price": round(getattr(current_candle, 'atr_percent_of_price', 0), 2),
                 "body_frac": round(getattr(current_candle, 'body_frac', 0), 2),
-                "buying_pressure": round(getattr(current_candle, 'buying_pressure', 0), 2)
-
-            },
-            # ZigZag signal data (if present)
-            "zsignal": {
-                "present": current_candle.zSignal is not None,
-                "signal_type": current_candle.zSignal.signal_type.value if current_candle.zSignal else None,
-                "uptrend": current_candle.zSignal.uptrend if current_candle.zSignal else None,
-                "price": round(current_candle.zSignal.price, 2) if current_candle.zSignal else None,
-                "resistance": round(current_candle.zSignal.resistance,
-                                    2) if current_candle.zSignal and current_candle.zSignal.resistance else None,
-                "support": round(current_candle.zSignal.support,
-                                 2) if current_candle.zSignal and current_candle.zSignal.support else None,
-                "timestamp": current_candle.zSignal.timestamp.isoformat() if current_candle.zSignal else None
+                "buying_pressure": round(getattr(current_candle, 'buying_pressure', 0), 2),
+                "zSignal_present": current_candle.zSignal is not None
             }
         })
 
@@ -1009,7 +750,9 @@ class ScannerService:
         try:
             # Check if there's already an active position for this ticker
             existing_position = await self.position_repository.has_active_position(ticker)
-
+            if existing_position:
+                self.logger.debug(f"Active position already exists for {ticker}, skipping scan")
+                return
             # Get candles from candlestick service
             candles = await self.candlestick_service.get_15min_bars(ticker)
             candles_5min = await self.candlestick_service.get_5min_bars(ticker)
@@ -1023,36 +766,22 @@ class ScannerService:
                 self.logger.debug(f"{ticker}: Not enough candles to evaluate")
                 return
             candle = candles[-1]
-            previous_candle = candles[-2]
-            if candle.zSignal is None:
-                candle_5min = candles_5min[-1]
-                previous_candle_5min = candles_5min[-2]
-                if candle_5min.zSignal is not None and candle_5min.zSignal.signal_type == ZigZagSignalType.BOTTOM:
-                    candle.zSignal = candle_5min.zSignal
-                elif previous_candle_5min.zSignal is not None and previous_candle_5min.zSignal.signal_type == ZigZagSignalType.BOTTOM:
-                    candle.zSignal = previous_candle_5min.zSignal
 
 
-            record_scan = False
-            if (candle.zSignal is not None and candle.zSignal.signal_type == ZigZagSignalType.BOTTOM) or candle.is_strong_bull_bar:
-                record_scan = True
-
+            record_scan = True
+            enter_into, stop_loss, target_price = await self.check_entry_conditions(ticker, candles, candles_5min, spy_candles_15min, report_bag)
             # Check entry conditions
-            if await self.check_entry_conditions(ticker, candles, candles_5min, spy_candles_15min, report_bag):
+            if enter_into:
                 self.logger.info(f"Entry conditions met for {ticker}")
 
-                if existing_position:
-                    self.logger.debug(f"Active position already exists for {ticker}, skipping scan")
-                    return
-
-                initial_stop_loss, stop_loss = self.calculate_stop_loss(candle)
-                take_profit = self.calculate_take_profit(candle, candle.close, stop_loss)
-                break_even_price = self.calculate_break_even(candle.close, stop_loss)
+                initial_stop_loss = stop_loss
+                take_profit = target_price
+                if stop_loss <= 0:
+                    initial_stop_loss, stop_loss = self.calculate_stop_loss(candle)
+                    take_profit = self.calculate_take_profit(candle, candle.close, stop_loss)
                 quantity = self.calculate_position_sizing(candle, candle.close, stop_loss, account_risk=self.trade_config.risk_amount)
 
-                # if quantity < self.trade_config.min_position_size:
-                #     self.logger.info(f"Calculated position size {quantity} is less than minimum {self.trade_config.min_position_size}, skipping trade for {ticker}")
-                #     return
+
 
                 position_size_rounded = round(quantity / 100) * 100
                 final_size = max(self.trade_config.min_position_size, position_size_rounded) if quantity > 0 else 0
@@ -1157,6 +886,9 @@ class ScannerService:
         self.logger.info("Starting scan_all_tickers")
         if not self._repo_initialized:
             await self.initialize()
+
+        await self.screener_service.check_and_run_half_past()
+
         tickers = self.load_tickers()
         if not tickers:
             self.logger.warning("No tickers to scan")

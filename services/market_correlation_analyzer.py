@@ -60,6 +60,10 @@ class PatternType(Enum):
     THREE_BLACK_CROWS = "Three Black Crows"
     Z_BOTTOM = "ZigZal Bottom"
     Z_TOP = "ZigZag Top"
+    BULLISH_TWO_BAR_MOMENTUM = "Bullish Two-Bar Momentum"
+    BULLISH_ENGULFING_CONT = "Bullish Engulfing Continuation"
+    BEARISH_ENGULFING_CONT = "Bearish Engulfing Continuation"
+    BEARISH_TWO_BAR_MOMENTUM = "Bearish Two-Bar Momentum"
     # Supply/Demand patterns
     DEMAND_ZONE = "Demand Zone"
     SUPPLY_ZONE = "Supply Zone"
@@ -1116,7 +1120,7 @@ class MarketCorrelationAnalyzer:
         )
 
         # enrich report_bag
-        report_bag['rs_analysis'] = {
+        report_bag['z_rs_analysis'] = {
             'components': {
                 'vwap': vwap_analysis.score,
                 'supertrend': supertrend_analysis.score,
@@ -1131,7 +1135,7 @@ class MarketCorrelationAnalyzer:
                 'regime': correlation_analysis.regime
             },
             'composite': composite,
-            'confidence': confidence,
+            'confidence': round(confidence, 3),
             'signal': signal.name,
             'interpretation': snapshot.interpretation
         }

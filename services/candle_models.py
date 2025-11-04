@@ -125,6 +125,8 @@ class Candle:
     def is_upper_wick_long(self) -> bool:
         return self.high - max(self.open, self.close) > self.range_size * 0.3
 
+    def has_upper_wick_long(self, threshold = 0.2) -> bool:
+        return self.high - max(self.open, self.close) > self.range_size * threshold
     @property
     def is_z_bull_bar(self) -> bool:
         """

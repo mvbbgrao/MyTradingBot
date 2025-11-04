@@ -62,7 +62,7 @@ class IntraDayScreenerService:
         self.last_download_time = None
         self.download_count = 0
         self.current_tickers: Set[str] = set()
-        
+        self.last_run_hour = None
         # State
         self.is_running = False
         self.download_task = None
@@ -108,7 +108,6 @@ class IntraDayScreenerService:
             ],
             "filter": [
                 {"left": "close", "operation": "in_range", "right": [8, 80]},
-                {"left": "change", "operation": "greater", "right": 0},
                 {"left": "ADR", "operation": "egreater", "right": 1},
                 {"left": "EMA20|60", "operation": "eless", "right": "close|60"},
                 {"left": "average_volume_10d_calc", "operation": "greater", "right": 2000000},
@@ -745,7 +744,33 @@ class IntraDayScreenerService:
                 self.logger.error(f"Error in download loop: {e}")
                 # Wait a bit before retrying
                 await asyncio.sleep(60)
-    
+
+    async def check_and_run_half_past( self,
+            start_hour: int = 6,
+            end_hour: int = 12
+    ):
+        """
+        Checks current time; if it's HH:30 between start_hour and end_hour
+        and hasn't run for that hour yet, runs the task coroutine.
+        Otherwise, returns immediately.
+        """
+
+        # tz = ZoneInfo(tz_name) if (tz_name and ZoneInfo) else None
+        # now = datetime.now(tz) if tz else datetime.now()
+        now = datetime.now(self.pst)
+
+        # Check if within allowed window
+        if not (start_hour <= now.hour <= end_hour):
+            return  # outside time window → skip
+
+        # Check if it's exactly :30 (± 1 minute grace)
+        if now.minute == 30 and self.last_run_hour != now.hour:
+            _last_run_hour = now.hour
+            await self.download_and_update()
+        else:
+            # Not the right minute or already ran this hour
+            return
+
     def get_status(self) -> Dict:
         """Get service status"""
         return {

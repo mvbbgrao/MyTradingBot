@@ -4,13 +4,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, time
 from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
-from typing import Dict, List, Optional, Set, Callable, Any
+from typing import Dict, List, Optional, Callable, Any
 import aiohttp
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import signal
 import sys
-from pathlib import Path
-import json
 import pytz
 
 from services.alpaca_service import AlpacaService
@@ -22,7 +20,7 @@ from services.order_execution_service import OrderExecutionService
 from services.candlestick_bars_service import CandleStickBarService
 from services.daily_stats_service import DailyStatsService, DailyStats
 from config.settings import (
-    EXIT_ALL_TIME, EXECUTION_TOLERANCE, BREAK_EVEN_FACTOR, DATABASE_PATH, LAST_TRADING_DAY
+    EXIT_ALL_TIME, BREAK_EVEN_FACTOR, DATABASE_PATH, DO_BREAK_EVEN
 )
 from services.order_flow_analyzer import EntryQuality
 
@@ -506,22 +504,22 @@ class TradeMonitor:
             exit_reason = ExitReason.TARGET
             await self._execute_exit(position, exit_reason, current_price)
 
-        else:
-            exit_reason = None
-            daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY, position.symbol)
-            if self._should_run_scan_every_5():
-
-                do_exit = await self._should_exit_technical_on_5(position, current_price, daily_stats)
-            #     daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY, position.symbol)
-            #     self.logger.debug(f"Checking {position.symbol} is running")
-            #     do_exit = await self._should_exit_technical_on_5(position, current_price, daily_stats)
-            if do_exit == False:
-                if self._should_run_scan_every_15():
-                    self.logger.debug(f"Checking {position.symbol} is running")
-                    do_exit = await self._should_exit_technical_on_15(position, current_price, daily_stats)
-            if do_exit:
-                exit_reason = ExitReason.TECHNICAL_EXIT
-                await self._execute_exit(position, exit_reason, current_price)
+        # else:
+        #     exit_reason = None
+        #     daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY, position.symbol)
+        #     if self._should_run_scan_every_5():
+        #
+        #         do_exit = await self._should_exit_technical_on_5(position, current_price, daily_stats)
+        #     #     daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY, position.symbol)
+        #     #     self.logger.debug(f"Checking {position.symbol} is running")
+        #     #     do_exit = await self._should_exit_technical_on_5(position, current_price, daily_stats)
+        #     if do_exit == False:
+        #         if self._should_run_scan_every_15():
+        #             self.logger.debug(f"Checking {position.symbol} is running")
+        #             do_exit = await self._should_exit_technical_on_15(position, current_price, daily_stats)
+        #     if do_exit:
+        #         exit_reason = ExitReason.TECHNICAL_EXIT
+        #         await self._execute_exit(position, exit_reason, current_price)
 
         # if do_exit:
         #     await self._execute_exit(position, exit_reason, current_price)
@@ -546,6 +544,9 @@ class TradeMonitor:
             break_even_3 = (BREAK_EVEN_FACTOR + 0.8) * f
             break_even_price_3 = position.entry_price + break_even_3 if position.direction == TradeDirection.LONG else position.entry_price - break_even_3
             # delta = current_price -  break_even_price_1
+
+            if not DO_BREAK_EVEN:
+                return
 
             if position.direction == TradeDirection.LONG and current_price > break_even_price_3:
                 new_trailing_stop = position.entry_price - round(0.9*f,2)  # Move stop to half the initial risk
@@ -640,7 +641,6 @@ class TradeMonitor:
             # if trd_score.primary_direction == 'short' and trd_score.entry_quality in (EntryQuality.GOOD,EntryQuality.EXCELLENT) and trd_score.confidence >= 80:
             #     return True
 
-            is_exit_signal = False
 
             # Get the last two bars
             current_bar = candles[-1]
