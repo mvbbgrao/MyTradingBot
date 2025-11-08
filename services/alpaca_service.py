@@ -23,6 +23,16 @@ class AlpacaService:
         except Exception as e:
             print(f"Error fetching quote for {symbol}: {e}")
             return None
+    async def get_last_trade_async(self, session: aiohttp.ClientSession, symbol: str) -> Optional[Dict]:
+        url = f"{self.base_url}/stocks/{symbol}/trades/latest"
+        try:
+            async with session.get(url, headers=self.headers) as response:
+                response.raise_for_status()
+                data = await response.json()
+                return data["trade"]
+        except Exception as e:
+            print(f"Error fetching quote for {symbol}: {e}")
+            return None
     async def get_latest_quote(self, symbol: str) -> Dict:
         """Get latest quote for a symbol"""
         url = f"{self.base_url}/stocks/quotes/latest"

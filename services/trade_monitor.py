@@ -20,7 +20,9 @@ from services.order_execution_service import OrderExecutionService
 from services.candlestick_bars_service import CandleStickBarService
 from services.daily_stats_service import DailyStatsService, DailyStats
 from config.settings import (
-    EXIT_ALL_TIME, BREAK_EVEN_FACTOR, DATABASE_PATH, DO_BREAK_EVEN
+    EXIT_ALL_TIME, BREAK_EVEN_FACTOR, DATABASE_PATH, DO_BREAK_EVEN, PARTIAL_AT_R, PARTIAL_FRACTION, DO_PARTIAL_TP,
+                BREAK_EVEN_AT_R, BREAK_EVEN_USE_CASH, BREAK_EVEN_UNLOCK_FACTOR, BREAK_EVEN_OFFSET_R,
+                TRAIL_AT_R, EMA_BUFFER_ATR, ATR_MULT, TRAIL_USE_EMA8, TRAIL_USE_ATR, TRAIL_USE_SWING, TRAIL_CHOOSE, USE_LEGACY_TRAIL_LOGIC
 )
 from services.order_flow_analyzer import EntryQuality
 
@@ -451,13 +453,13 @@ class TradeMonitor:
         try:
             async with self._get_session() as session:
                 quote_data = await self._retry_async(
-                    self.alpaca_service.get_last_quote_async,
+                    self.alpaca_service.get_last_trade_async,
                     session,
                     position.symbol
                 )
 
-                if quote_data and 'bp' in quote_data:
-                    current_price = float(quote_data['bp'])
+                if quote_data and 'p' in quote_data:
+                    current_price = float(quote_data['p'])
                     position.current_price = current_price
 
                     # Update price extremes for trailing stops
@@ -487,8 +489,6 @@ class TradeMonitor:
             return
 
         current_price = position.current_price
-        do_exit = False
-        exit_reason = None
 
         if self._should_exit_time(position):
             exit_reason = ExitReason.TIME_EXIT
@@ -504,7 +504,12 @@ class TradeMonitor:
             exit_reason = ExitReason.TARGET
             await self._execute_exit(position, exit_reason, current_price)
 
-        # else:
+        # elif self._should_run_scan_every_15():
+        #     do_exit = await self._should_exit_technical_on_15(position, current_price)
+        #
+        #     if do_exit:
+        #         exit_reason = ExitReason.TECHNICAL_EXIT
+        #         await self._execute_exit(position, exit_reason, current_price)
         #     exit_reason = None
         #     daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY, position.symbol)
         #     if self._should_run_scan_every_5():
@@ -517,14 +522,14 @@ class TradeMonitor:
         #         if self._should_run_scan_every_15():
         #             self.logger.debug(f"Checking {position.symbol} is running")
         #             do_exit = await self._should_exit_technical_on_15(position, current_price, daily_stats)
-        #     if do_exit:
-        #         exit_reason = ExitReason.TECHNICAL_EXIT
-        #         await self._execute_exit(position, exit_reason, current_price)
+
 
         # if do_exit:
         #     await self._execute_exit(position, exit_reason, current_price)
-
-        await self._update_position_stop_price(position)
+        if USE_LEGACY_TRAIL_LOGIC:
+            await self._update_position_stop_price(position)
+        else:
+            await self._update_position_stop_price_v2(position)
 
     async def _update_position_stop_price(self, position:TradePosition):
         """Update position stop price for trailing stops."""
@@ -539,32 +544,11 @@ class TradeMonitor:
             f = abs(position.entry_price - position.initial_stop_loss)
             break_even_1 = BREAK_EVEN_FACTOR * f
             break_even_price_1 = position.entry_price + break_even_1 if position.direction == TradeDirection.LONG else position.entry_price - break_even_1
-            break_even_2 = (BREAK_EVEN_FACTOR + 0.4) * f
-            break_even_price_2 = position.entry_price + break_even_2 if position.direction == TradeDirection.LONG else position.entry_price - break_even_2
-            break_even_3 = (BREAK_EVEN_FACTOR + 0.8) * f
-            break_even_price_3 = position.entry_price + break_even_3 if position.direction == TradeDirection.LONG else position.entry_price - break_even_3
-            # delta = current_price -  break_even_price_1
 
             if not DO_BREAK_EVEN:
                 return
 
-            if position.direction == TradeDirection.LONG and current_price > break_even_price_3:
-                new_trailing_stop = position.entry_price - round(0.9*f,2)  # Move stop to half the initial risk
-                if position.stop_loss is None or new_trailing_stop > position.stop_loss:
-                    position.stop_loss = new_trailing_stop
-                    self.logger.info(f"Updated trailing stop for {position.symbol} to ${position.stop_loss:.2f}")
-                    # Update in database
-                    await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss)
-                    self.metrics.database_queries += 1
-            elif position.direction == TradeDirection.LONG and current_price > break_even_price_2:
-                new_trailing_stop = position.entry_price - round(f*0.7,2)  # Move stop to half the initial risk
-                if position.stop_loss is None or new_trailing_stop > position.stop_loss:
-                    position.stop_loss = new_trailing_stop
-                    self.logger.info(f"Updated trailing stop for {position.symbol} to ${position.stop_loss:.2f}")
-                    # Update in database
-                    await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss)
-                    self.metrics.database_queries += 1
-            elif position.direction == TradeDirection.LONG and current_price > break_even_price_1:
+            if position.direction == TradeDirection.LONG and current_price > break_even_price_1:
                 new_trailing_stop = position.entry_price - round(f/2,2)  # Move stop to half the initial risk
                 if position.stop_loss is None or new_trailing_stop > position.stop_loss:
                     position.stop_loss = new_trailing_stop
@@ -585,6 +569,145 @@ class TradeMonitor:
             self.logger.error(f"Failed to update trailing stop for {position.symbol}: {e}")
             raise
 
+    async def _update_position_stop_price_v2(self, position: TradePosition):
+        """Adaptive exit policy for 15-min strategy:
+           - 1.2R: optional partial (1/3)
+           - 1.5R: move stop to breakeven (R-based) OR when cash PnL >= initial risk (cash-based)
+           - 2.0R: start trailing under prior 15-min swing (long) / above prior swing (short)
+        """
+        try:
+            if not position.is_active or position.current_price <= 0:
+                return
+
+            r_now = self._current_r_multiple(position)
+            rps = self._risk_per_share(position)
+            if rps <= 0:
+                return
+
+            # ---------- 1) Partial at 1.2R ----------
+            if DO_PARTIAL_TP and (not position.partial_taken_r1_2) and r_now >= PARTIAL_AT_R and position.quantity >= 2:
+                await self._maybe_take_partial(position, PARTIAL_FRACTION)
+
+            # ---------- 2) Breakeven at 1.5R OR when cash PnL covers initial risk ----------
+            if DO_BREAK_EVEN and (not position.moved_to_breakeven):
+                move_to_be = False
+
+                # R-based trigger (preferred)
+                if r_now >= BREAK_EVEN_AT_R:
+                    move_to_be = True
+
+                # Cash-risk aware trigger (optional / additive)
+                if BREAK_EVEN_USE_CASH:
+                    # Unrealized PnL in cash terms
+                    if position.direction == TradeDirection.LONG:
+                        unreal = (position.current_price - position.entry_price) * position.quantity
+                    else:
+                        unreal = (position.entry_price - position.current_price) * position.quantity
+                    if unreal >= BREAK_EVEN_UNLOCK_FACTOR * self._risk_amount(position):
+                        move_to_be = True
+
+                if move_to_be:
+                    new_stop = self._breakeven_price(position, offset_r=BREAK_EVEN_OFFSET_R)
+                    # Only improve stop
+                    if position.direction == TradeDirection.LONG:
+                        if position.stop_loss is None or new_stop > position.stop_loss:
+                            position.stop_loss = new_stop
+                    else:
+                        if position.stop_loss is None or new_stop < position.stop_loss:
+                            position.stop_loss = new_stop
+                    position.moved_to_breakeven = True
+                    await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss, position.moved_to_breakeven)
+                    self.metrics.database_queries += 1
+
+                    self.logger.info(f"{position.symbol}: moved stop to BE @ {position.stop_loss}")
+
+                    # ---------- 3) Trail at 2.0R (EMA8 + 1.5*ATR + optional swing) ----------
+            if r_now >= TRAIL_AT_R:
+                # Pull enough 15m bars to compute ATR & EMA
+
+                try:
+                    candles = await self.candlestick_service.get_15min_bars(position.symbol)
+                except Exception:
+                    candles = None
+
+                if candles and len(candles) >= 3:
+                    last, prev = candles[-1], candles[-2]
+                    closes = [c.close for c in candles]
+                    highs = [c.high for c in candles]
+                    lows = [c.low for c in candles]
+
+                    atr_val = last.atr
+                    ema8_val = last.ema8
+
+                    # Candidate 1: EMA8 trail (with small ATR buffer)
+                    ema_buffer = (EMA_BUFFER_ATR or 0.0) * (atr_val if atr_val == atr_val else 0.0)  # NaN-safe
+                    if position.direction == TradeDirection.LONG:
+                        ema_trail = ema8_val - ema_buffer
+                    else:
+                        ema_trail = ema8_val + ema_buffer
+
+                    # Candidate 2: ATR trail (close ± ATR_MULT*ATR)
+                    if position.direction == TradeDirection.LONG:
+                        atr_trail = closes[-1] - (ATR_MULT * atr_val if atr_val == atr_val else 0.0)
+                    else:
+                        atr_trail = closes[-1] + (ATR_MULT * atr_val if atr_val == atr_val else 0.0)
+
+                    # Candidate 3: prior swing (your earlier logic using last two bars)
+                    swing_trail = None
+                    if TRAIL_USE_SWING and len(candles) >= 2:
+
+                        if position.direction == TradeDirection.LONG:
+                            swing_trail = min(last.low, prev.low)
+                        else:
+                            swing_trail = max(last.high, prev.high)
+
+                    # Choose the trailing stop according to policy
+                    candidates = []
+                    if TRAIL_USE_EMA8 and ema8_val == ema8_val:  # NaN check
+                        candidates.append(("ema8", ema_trail))
+                    if TRAIL_USE_ATR and atr_val == atr_val:
+                        candidates.append(("atr", atr_trail))
+                    if TRAIL_USE_SWING and swing_trail is not None:
+                        candidates.append(("swing", swing_trail))
+
+                    if candidates:
+                        if position.direction == TradeDirection.LONG:
+                            # tightest = highest stop (most protective)
+                            chosen_name, chosen_stop = max(candidates,
+                                                           key=lambda kv: kv[1]) if TRAIL_CHOOSE == "tightest" else {
+                                "ema8_only": candidates[0],
+                                "atr_only": candidates[1] if len(candidates) > 1 else candidates[0],
+                                "swing_only": ("swing", swing_trail)
+                            }.get(TRAIL_CHOOSE, max(candidates, key=lambda kv: kv[1]))
+                            chosen_stop = float(self._round_price(chosen_stop))
+                            if position.stop_loss is None or chosen_stop > position.stop_loss:
+                                position.stop_loss = chosen_stop
+                                await self.position_repo.update_position_stop_loss(position.request_id,
+                                                                                   position.stop_loss, position.moved_to_breakeven)
+                                self.metrics.database_queries += 1
+                                self.logger.info(
+                                    f"{position.symbol}: trail (LONG) via {chosen_name} -> {position.stop_loss}")
+                        else:
+                            # tightest = lowest stop for shorts
+                            chosen_name, chosen_stop = min(candidates,
+                                                           key=lambda kv: kv[1]) if TRAIL_CHOOSE == "tightest" else {
+                                "ema8_only": candidates[0],
+                                "atr_only": candidates[1] if len(candidates) > 1 else candidates[0],
+                                "swing_only": ("swing", swing_trail)
+                            }.get(TRAIL_CHOOSE, min(candidates, key=lambda kv: kv[1]))
+                            chosen_stop = float(self._round_price(chosen_stop))
+                            if position.stop_loss is None or chosen_stop < position.stop_loss:
+                                position.stop_loss = chosen_stop
+                                await self.position_repo.update_position_stop_loss(position.request_id,
+                                                                                   position.stop_loss, position.moved_to_breakeven)
+                                self.metrics.database_queries += 1
+                                self.logger.info(
+                                    f"{position.symbol}: trail (SHORT) via {chosen_name} -> {position.stop_loss}")
+
+
+        except Exception as e:
+            self.logger.error(f"Failed to update trailing/breakeven for {position.symbol}: {e}")
+            raise
     def _should_exit_time(self, position: TradePosition) -> bool:
         """Check if position should be exited due to configured time."""
         exit_time_str = EXIT_ALL_TIME
@@ -612,7 +735,7 @@ class TradeMonitor:
             self.logger.error(f"Invalid exit_time_pst format '{exit_time_str}'. Use HH:MM format: {e}")
             return False
 
-    async def _should_exit_technical_on_15(self, position: TradePosition, current_price: float, daily_stats: DailyStats ) -> bool:
+    async def _should_exit_technical_on_15(self, position: TradePosition, current_price: float ) -> bool:
         """
         Check if position should be exited based on 15-minute technical conditions.
         Only runs after 25 minutes from position entry time.
@@ -1148,6 +1271,69 @@ class TradeMonitor:
             self.logger.error(f"Failed to get positions for {symbol}: {e}")
             raise TradeMonitorError(f"Failed to get positions for {symbol}: {e}") from e
 
+    # --- helpers: risk, R-multiple, direction-safe ops ---
+
+    def _risk_per_share(self, p: TradePosition) -> float:
+        if p.initial_risk_per_share and p.initial_risk_per_share > 0:
+            return p.initial_risk_per_share
+        if p.initial_stop_loss is None:
+            return 0.0
+        rps = abs(p.entry_price - p.initial_stop_loss)
+        p.initial_risk_per_share = rps
+        return rps
+
+    def _risk_amount(self, p: TradePosition) -> float:
+        if p.initial_risk_amount and p.initial_risk_amount > 0:
+            return p.initial_risk_amount
+        rps = self._risk_per_share(p)
+        amt = rps * max(0, p.quantity)
+        p.initial_risk_amount = amt
+        return amt
+
+    def _current_r_multiple(self, p: TradePosition) -> float:
+        rps = self._risk_per_share(p)
+        if rps <= 0 or p.current_price <= 0:
+            return 0.0
+        move = (p.current_price - p.entry_price) if p.direction == TradeDirection.LONG else (
+                    p.entry_price - p.current_price)
+        return move / rps
+
+    def _breakeven_price(self, p: TradePosition, offset_r: float = 0.0) -> float:
+        rps = self._risk_per_share(p)
+        offset = offset_r * rps
+        be = p.entry_price + (offset if p.direction == TradeDirection.LONG else -offset)
+        return float(self._round_price(be))
+
+    async def _maybe_take_partial(self, p: TradePosition, fraction: float) -> None:
+        """Take a partial at market (or limit via order_service.exit), then update DB quantity."""
+        try:
+            qty = max(1, int(round(p.quantity * fraction)))
+            if qty >= p.quantity:  # protect against full close
+                qty = p.quantity // 3 or 1
+            if qty <= 0:
+                return
+
+            # execute partial
+            exit_px = float(self._round_price(p.current_price))
+            await self._retry_async(self.order_service.cancel_and_sell, p.symbol, exit_px, qty)
+
+            # reduce position quantity in DB + memory
+            # if hasattr(self.position_repo, "reduce_position_quantity"):
+            #     await self.position_repo.reduce_position_quantity(p.request_id, qty, realized_price=exit_px)
+            #     self.metrics.database_queries += 1
+            # else:
+            # Fallback: adjust in-memory; persist stop if method missing
+            p.quantity -= qty
+
+            p.partial_taken_r1_2 = True
+            p.stop_loss = self._breakeven_price(p, offset_r=0.5)
+            await self.position_repo.reduce_position_quantity(p.request_id, qty, p.stop_loss, p.partial_taken_r1_2)
+
+            self.logger.info(f"{p.symbol}: Partial {qty} @ {exit_px} (fraction={fraction})")
+        except Exception as e:
+            self.logger.error(f"{p.symbol}: partial exit failed: {e}")
+            # continue without partial
+
     async def __aenter__(self):
         """Async context manager entry."""
         await self.start_monitoring()
@@ -1162,47 +1348,3 @@ class TradeMonitor:
         return f"TradeMonitor(state={self.state.value}')"
 
 
-# example usage
-# if __name__ == "__main__":
-#     import os
-#     import logging
-#
-#     # Setup logging
-#     logging.basicConfig(level=logging.INFO)
-#     logger = logging.getLogger("TradeMonitorExample")
-#
-#     # Example configuration
-#     DB_PATH = "e:/database/market_data.db"
-#     ALPACA_API_KEY = ""
-#     ALPACA_API_SECRET = ""
-#     ALPACA_BASE_URL = "https://data.alpaca.markets/v2"
-#     TRADERPOST_URL = ""
-#     if not ALPACA_API_KEY or not ALPACA_API_SECRET:
-#         logger.error("Alpaca API credentials are not set in environment variables.")
-#         sys.exit(1)
-#
-#     # Initialize services
-#     alpaca_service = AlpacaService(ALPACA_API_KEY, ALPACA_API_SECRET, ALPACA_BASE_URL)
-#     order_service = OrderExecutionService(TRADERPOST_URL)
-#
-#     # Create TradeMonitor instance
-#     trade_monitor = TradeMonitor(
-#         db_path=DB_PATH,
-#         alpaca_service=alpaca_service,
-#         order_service=order_service,
-#         logger=logger
-#     )
-#
-#     async def main():
-#         await trade_monitor.start_monitoring()
-#
-#         # Run for a certain period for demonstration (e.g., 1 minute)
-#         await asyncio.sleep(60)
-#
-#         await trade_monitor.stop_monitoring()
-#
-#     try:
-#         asyncio.run(main())
-#     except KeyboardInterrupt:
-#         logger.info("Interrupted by user, shutting down...")
-#         asyncio.run(trade_monitor.stop_monitoring())

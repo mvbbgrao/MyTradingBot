@@ -40,5 +40,19 @@ class TradePosition:
     highest_price: float = 0.0
     lowest_price : float = 0.0
 
+    # ⬇️ new, for R-aware exits
+    initial_risk_per_share: Optional[float] = None  # computed as |entry - initial_stop_loss|
+    initial_risk_amount: Optional[float] = None  # risk_per_share * quantity
+
+    # ⬇️ execution state flags
+    partial_taken_r1_2: bool = False
+    moved_to_breakeven: bool = False
+    last_trail_update_ts: Optional[datetime] = None
+
+    actual_stop_loss: Optional[float] = None
+    initial_quantity: float = 0.0
+
+
+
 
 

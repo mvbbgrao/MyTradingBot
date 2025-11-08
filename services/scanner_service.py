@@ -180,9 +180,9 @@ class ScannerService:
         of_analysis_result = ofa.analyze_order_flow_pattern(candles_15min)
         trade_score = ofa.calculate_trade_score(candles_15min, of_analysis_result)
 
-        all_conditions_met = self.check_prereqs(current_candle, ib_candle, vwap_level, daily_stats, report_bag)
+        all_conditions_met = self.check_prereqs(current_candle, ib_candle, vwap_level, daily_stats,len(todays_candles_15min), report_bag)
         desired_signal_strength = self.trade_config.signal_strength
-        if len(todays_candles_15min) < 3:
+        if len(todays_candles_15min) < 3 and current_candle.is_super_strong_bull_bar == False:
             desired_signal_strength = SignalStrength.STRONG.value
         relative_strength = False
         if vwap_relative_strength > 0.15:
@@ -195,12 +195,17 @@ class ScannerService:
             "z_recom": trade_score.to_dict() if trade_score else None
         })
         entry_signal_found = False
+        signal_found = False
         if trade_score.primary_direction == "long":
             if trade_score.entry_quality.value >= self.trade_config.entry_quality and trade_score.confidence >= self.trade_config.confidence and trade_score.signal_strength.value > desired_signal_strength:
+                self.logger.info(
+                    f"{ticker}: Long Signal - {pst_time.strftime("%Y-%m-%d %H:%M:%S")}  Trade Score: {trade_score.entry_quality.name} - Confidence: {trade_score.confidence} - Signal Strength: {trade_score.signal_strength.name}")
+                signal_found = True
+
                 entry, stop = self.check_entry_on_5min(candles_5min, round(current_candle.atr, 2), report_bag)
                 stop_confluence = self.check_stop_confluence(low_of_day, daily_stats.atr, ib_candle,
                                                                   current_candle.close, stop, report_bag)
-                zone_confluence = self.check_zone_confluence(current_candle.atr, ib_candle, current_candle.close, report_bag)
+                zone_confluence = self.check_zone_confluence(current_candle, ib_candle, current_candle.close, report_bag)
                 position_confluence, pos_size = self.position_check_confluence(current_candle.close, stop, report_bag)
                 time_confluence = self.time_of_day_confluence(pst_time, report_bag)
                 if entry and stop_confluence and all_conditions_met and zone_confluence and position_confluence and time_confluence:
@@ -209,11 +214,12 @@ class ScannerService:
                     stop_loss = stop - 1 * TICK_SIZE
                     target_price = current_candle.close + (current_candle.close - stop_loss) * self.trade_config.risk_reward_ratio
         report_bag['a_entry_signal_found'] = entry_signal_found
+        report_bag['a_signal_found'] = signal_found
 
         return do_trade_signal, stop_loss, target_price
 
     def check_prereqs(self, current_candle, ib_candle, vwap_level: float, daily_stats: DailyStats,
-                      report_bag: dict) -> bool:
+                      no_of_today_candles, report_bag: dict) -> bool:
         all_conditions_met = True
 
         # Check if close is above vwap_level
@@ -221,7 +227,9 @@ class ScannerService:
         report_bag['close_above_vwap'] = close_above_vwap
         if not close_above_vwap:
             all_conditions_met = False
-
+        # if current_candle.close > current_candle.vwap_upper + 1.1 * (current_candle.vwap_upper - current_candle.vwap) and no_of_today_candles > 4:
+        #     all_conditions_met = False
+        #     report_bag['close_far_above_vwap_double_upper'] = True
         if ib_candle.is_red:
             if ib_candle.has_upper_wick_long():
                 if current_candle.close < ib_candle.high:
@@ -242,6 +250,7 @@ class ScannerService:
         if daily_stats and daily_stats.atr:
             normalized_ib = (ib_candle.high - ib_candle.low) / daily_stats.atr
             normalized_ib_ok = normalized_ib <= 0.75
+            report_bag['normalized_ib'] = normalized_ib
             report_bag['normalized_ib_ok'] = normalized_ib_ok
             if not normalized_ib_ok:
                 all_conditions_met = False
@@ -268,7 +277,7 @@ class ScannerService:
             if body_size == 0:
                 return False
             body_above_ema = body_top - ema39
-            return (body_above_ema / body_size) >= 0.7
+            return (body_above_ema / body_size) >= 0.2
 
         # Condition 2: both open and close above ema39
         if open_ > ema39 and close > ema39:
@@ -383,7 +392,7 @@ class ScannerService:
 
         proj_high_ib = low_of_day + k * ib_floor + buffer
         proj_high_atr = low_of_day + atr_floor_mult * daily_atr
-        projected_high = min(proj_high_ib, proj_high_atr)
+        projected_high = proj_high_ib #min(proj_high_ib, proj_high_atr)
 
         target = entry + 1.75 * (entry - stop_loss)
 
@@ -403,14 +412,17 @@ class ScannerService:
         report_bag['stop_confluence_reason'] = 'target_above_projected_high'
         return False
 
-    def check_zone_confluence(self, atr, ib_candle, close, report_bag):
+    def check_zone_confluence(self, current_candle, ib_candle, close, report_bag):
         ib_range = ib_candle.high - ib_candle.low
         ib_1 = ib_candle.high + ib_range
         ib_2 = ib_candle.high + 2 * ib_range
-        resistance_zone_1 = ib_1 - atr
-        resistance_zone_2 = ib_2 - atr
+        resistance_zone_1 = ib_1 - current_candle.atr
+        resistance_zone_2 = ib_2 - current_candle.atr
 
-        if resistance_zone_1 < close < (ib_1 + 0.1 * atr):
+        if current_candle.close > ib_candle.high > current_candle.open:
+            return True
+
+        if resistance_zone_1 < close < (ib_1 + 0.1 * current_candle.atr):
             report_bag['a_zone_confluence'] = False
             report_bag['zone_confluence_reason'] = 'close_in_resistance_zone_1'
             return False
@@ -454,6 +466,7 @@ class ScannerService:
                     "low": round(daily_stats.low, 2),
                     "close": round(daily_stats.close, 2),
                     "volume": daily_stats.volume,
+                    "atr": round(daily_stats.atr, 4) if daily_stats.atr else None,
                     "vwap": round(daily_stats.vwap, 2) if daily_stats.vwap else None,
                     "session_high": round(daily_stats.session_high, 2) if daily_stats.session_high else None,
                     "session_low": round(daily_stats.session_low, 2) if daily_stats.session_low else None,
@@ -774,7 +787,7 @@ class ScannerService:
             if enter_into:
                 self.logger.info(f"Entry conditions met for {ticker}")
 
-                initial_stop_loss = stop_loss
+                initial_stop_loss = min(stop_loss, candle.low - 1 * TICK_SIZE)
                 take_profit = target_price
                 if stop_loss <= 0:
                     initial_stop_loss, stop_loss = self.calculate_stop_loss(candle)
@@ -819,7 +832,10 @@ class ScannerService:
                                 stop_loss=stop_loss,
                                 target=take_profit,
                                 initial_stop_loss=initial_stop_loss,
-                                report_bag=report_bag
+                                report_bag=report_bag,
+                                initial_risk_per_share= abs(candle.close - stop_loss),
+                                initial_quantity=quantity,
+                                actual_stop_loss=stop_loss
                             )
 
                             # Save to database using position repository
@@ -887,7 +903,7 @@ class ScannerService:
         if not self._repo_initialized:
             await self.initialize()
 
-        await self.screener_service.check_and_run_half_past()
+        # await self.screener_service.check_and_run_half_past()
 
         tickers = self.load_tickers()
         if not tickers:

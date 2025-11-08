@@ -132,7 +132,6 @@ class TradePositionRepository:
                     WHEN duplicate_object THEN null;
                 END $$;
             ''')
-
             await conn.execute('''
                 CREATE TABLE IF NOT EXISTS trade_positions (
                     id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -157,21 +156,23 @@ class TradePositionRepository:
                     moved_to_breakeven BOOLEAN NOT NULL DEFAULT FALSE,
                     last_trail_update_ts TIMESTAMP WITH TIME ZONE,
                     report_bag JSONB,
+                    actual_stop_loss DECIMAL(10,4),
+                    initial_quantity INTEGER,
                     CONSTRAINT check_exit_data CHECK(
                         (is_active = FALSE AND exit_price IS NOT NULL AND exit_time IS NOT NULL)
                         OR is_active = TRUE
                     )
                 )
             ''')
-
-            # Add new columns if they don't exist
             for alter_sql in [
                 "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS initial_stop_loss DECIMAL(10,4) CHECK(initial_stop_loss > 0)",
                 "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS report_bag JSONB",
                 "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS initial_risk_per_share DECIMAL(10,4)",
                 "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS partial_taken_r1_2 BOOLEAN NOT NULL DEFAULT FALSE",
                 "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS moved_to_breakeven BOOLEAN NOT NULL DEFAULT FALSE",
-                "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS last_trail_update_ts TIMESTAMP WITH TIME ZONE"
+                "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS last_trail_update_ts TIMESTAMP WITH TIME ZONE",
+                "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS actual_stop_loss DECIMAL(10,4)",
+                "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS initial_quantity INTEGER"
             ]:
                 try:
                     await conn.execute(alter_sql)
@@ -266,8 +267,12 @@ class TradePositionRepository:
             partial_taken_r1_2=bool(row.get('partial_taken_r1_2', False)),
             moved_to_breakeven=bool(row.get('moved_to_breakeven', False)),
             last_trail_update_ts=row.get('last_trail_update_ts'),
+            actual_stop_loss=float(row['actual_stop_loss']) if row.get('actual_stop_loss') is not None else None,
+            initial_quantity=row.get('initial_quantity')
         )
         pos.initial_risk_amount = pos.initial_risk_per_share * pos.quantity if pos.initial_risk_per_share else None
+        if pos.initial_quantity is None or pos.initial_quantity <= 0:
+            pos.initial_quantity = pos.quantity
         report_bag = row['report_bag'] if row['report_bag'] else {}
         if isinstance(report_bag, str):
             pos.report_bag = json.loads(report_bag)
@@ -320,11 +325,13 @@ class TradePositionRepository:
                     INSERT INTO trade_positions (
                         symbol, entry_price, quantity, direction, entry_time, request_id,
                         stop_loss, target, is_active, exit_price, exit_time, exit_reason, pnl,
-                        initial_stop_loss, initial_risk_per_share, partial_taken_r1_2, moved_to_breakeven, last_trail_update_ts, report_bag
+                        initial_stop_loss, initial_risk_per_share, partial_taken_r1_2, moved_to_breakeven, last_trail_update_ts, report_bag,
+                        actual_stop_loss, initial_quantity
                     ) VALUES (
                         $1, $2, $3, $4, $5, $6,
                         $7, $8, $9, $10, $11, $12, $13,
-                        $14, $15, $16, $17, $18, $19
+                        $14, $15, $16, $17, $18, $19,
+                        $20, $21
                     ) RETURNING id
                 ''',
                 position.symbol.upper().strip(),
@@ -345,7 +352,9 @@ class TradePositionRepository:
                 position.partial_taken_r1_2,
                 position.moved_to_breakeven,
                 position.last_trail_update_ts,
-                json.dumps(cleaned_report_bag)
+                json.dumps(cleaned_report_bag),
+                position.actual_stop_loss,
+                position.initial_quantity
                 )
                 position_id = result['id']
                 self.logger.info(
@@ -372,8 +381,8 @@ class TradePositionRepository:
                         exit_time = $11, exit_reason = $12, pnl = $13,
                         initial_stop_loss = $14, initial_risk_per_share = $15,
                         partial_taken_r1_2 = $16, moved_to_breakeven = $17, last_trail_update_ts = $18,
-                        report_bag = $19
-                    WHERE id = $20
+                        report_bag = $19, actual_stop_loss = $20, initial_quantity = $21
+                    WHERE id = $22
                 ''',
                 position.symbol.upper().strip(),
                 position.entry_price,
@@ -394,6 +403,8 @@ class TradePositionRepository:
                 position.moved_to_breakeven,
                 position.last_trail_update_ts,
                 json.dumps(cleaned_report_bag),
+                position.actual_stop_loss,
+                position.initial_quantity,
                 position_id
                 )
                 updated = result == "UPDATE 1"
@@ -423,8 +434,8 @@ class TradePositionRepository:
                         exit_reason = $11, pnl = $12,
                         initial_stop_loss = $13, initial_risk_per_share = $14,
                         partial_taken_r1_2 = $15, moved_to_breakeven = $16, last_trail_update_ts = $17,
-                        report_bag = $18
-                    WHERE request_id = $19
+                        report_bag = $18, actual_stop_loss = $19, initial_quantity = $20
+                    WHERE request_id = $21
                 ''',
                 position.symbol.upper().strip(),
                 position.entry_price,
@@ -444,6 +455,8 @@ class TradePositionRepository:
                 position.moved_to_breakeven,
                 position.last_trail_update_ts,
                 json.dumps(cleaned_report_bag),
+                position.actual_stop_loss,
+                position.initial_quantity,
                 request_id
                 )
                 updated = result == "UPDATE 1"
@@ -521,7 +534,7 @@ class TradePositionRepository:
             self.logger.error(f"Failed to close position {request_id}: {e}")
             raise TradePositionRepositoryError(f"Failed to close position: {e}") from e
 
-    async def update_position_stop_loss(self, request_id: str, stop_loss: float) -> bool:
+    async def update_position_stop_loss(self, request_id: str, stop_loss: float, move_to_be: bool = False) -> bool:
         """
         Update the stop loss price for a position.
 
@@ -538,8 +551,8 @@ class TradePositionRepository:
 
             async with self._get_connection() as conn:
                 result = await conn.execute('''
-                    UPDATE trade_positions SET stop_loss = $1 WHERE request_id = $2
-                ''', stop_loss, request_id)
+                    UPDATE trade_positions SET stop_loss = $1, moved_to_breakeven = $2, last_trail_update_ts = $3 WHERE request_id = $4
+                ''', stop_loss, move_to_be, datetime.now(), request_id)
                 updated = result == "UPDATE 1"
                 if updated:
                     self.logger.info(f"Updated stop loss for position {request_id}")
@@ -916,3 +929,29 @@ class TradePositionRepository:
                 'connection_status': 'unhealthy',
                 'error': str(e)
             }
+
+    async def reduce_position_quantity(self, request_id, qty, stop_loss: float, partial_taken_r1_2):
+        try:
+            if qty < 0:
+                raise InvalidPositionDataError("Quantity must be positive")
+            if stop_loss <= 0:
+                raise InvalidPositionDataError("Stop loss must be positive")
+
+            async with self._get_connection() as conn:
+                result = await conn.execute('''
+                                            UPDATE trade_positions
+                                            SET quantity          = $1,
+                                                partial_taken_r1_2 = $2,
+                                                stop_loss         = $3,
+                                                last_trail_update_ts = $4
+                                            WHERE request_id = $5
+                                            ''', qty, partial_taken_r1_2, stop_loss, datetime.now(), request_id)
+                updated = result == "UPDATE 1"
+                if updated:
+                    self.logger.info(f"Updated quantity for position {request_id}")
+                else:
+                    self.logger.warning(f"No position found with request_id: {request_id}")
+                return updated
+        except Exception as e:
+            self.logger.error(f"Failed to update quantity for position {request_id}: {e}")
+            raise TradePositionRepositoryError(f"Failed to update stop loss: {e}") from e

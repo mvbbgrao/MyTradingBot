@@ -107,7 +107,7 @@ class IntraDayScreenerService:
                 "beta_1_year", "market_cap_basic"
             ],
             "filter": [
-                {"left": "close", "operation": "in_range", "right": [8, 80]},
+                {"left": "close", "operation": "in_range", "right": [8, 85]},
                 {"left": "ADR", "operation": "egreater", "right": 1},
                 {"left": "EMA20|60", "operation": "eless", "right": "close|60"},
                 {"left": "average_volume_10d_calc", "operation": "greater", "right": 2000000},

@@ -43,6 +43,7 @@ class Candle:
     low: float
     close: float
     volume: int
+    timeframe: int = 15
     vwap: Optional[float] = None  # Volume Weighted Average Price
     vwap_upper: Optional[float] = None
     vwap_lower: Optional[float] = None

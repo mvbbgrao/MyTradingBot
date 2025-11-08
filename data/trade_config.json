@@ -1,12 +1,12 @@
 {
   "confidence": 70,
-  "entry_quality": 2,
+  "entry_quality": 1,
   "signal_strength": 1,
   "stop_trade": false,
-  "risk_reward_ratio": 1.95,
+  "risk_reward_ratio": 2.26,
   "max_position_size": 1000,
-  "min_position_size": 200,
-  "risk_amount": 150,
+  "min_position_size": 180,
+  "risk_amount": 135,
   "max_risk_amount": 200
 
 }

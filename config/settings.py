@@ -1,6 +1,25 @@
 """
 Configuration settings for the Trading Day Simulator
-"""
+"""# R / exit policy
+PARTIAL_AT_R = 1.2
+PARTIAL_FRACTION = 0.25  # 1/3
+BREAK_EVEN_AT_R = 1.5    # R-based trigger
+BREAK_EVEN_USE_CASH = False  # cash-risk aware switch
+BREAK_EVEN_UNLOCK_FACTOR = 1.0  # >= 1.0 * initial_risk_amount
+BREAK_EVEN_OFFSET_R = 0.0      # stop = entry ± (offset_r * risk_per_share)
+TRAIL_AT_R = 2.0
+DO_PARTIAL_TP = True
+# settings.py (or leave missing; defaults are in-code)
+TRAIL_USE_EMA8 = True
+TRAIL_USE_ATR = True
+TRAIL_USE_SWING = True        # keep your previous swing(low/high) trail too
+EMA_PERIOD = 8
+EMA_BUFFER_ATR = 0.20         # place stop ~0.2×ATR beyond EMA for breathing room
+ATR_LENGTH = 8
+ATR_MULT = 1.5                # your requested 1.5×ATR trail
+TRAIL_CHOOSE = "tightest"     # "tightest" (max for longs / min for shorts) or "ema8_only" / "atr_only" / "swing_only"
+
+USE_LEGACY_TRAIL_LOGIC = False  # to keep old behavior for comparison
 
 TICKERS_FILE = 'data/tickers.txt'
 TRADE_CONFIG_FILE = 'data/trade_config.json'
@@ -18,33 +37,19 @@ TRADERPOST_URL = "https://webhooks.traderspost.io/trading/webhook/c2340c0c-e7eb-
     #"https://webhooks.traderspost.io/trading/webhook/c2340c0c-e7eb-4c63-9899-c7844d988cff/6724cb3888ee3eee1558986833dc8098"
 
 # Trading Configuration
-RISK_REWARD_RATIO = 2  # 1:1 default, configurable
+
 EXECUTION_TOLERANCE = 0.02  # Up to 15 cents slippage
-DO_BREAK_EVEN = False
+DO_BREAK_EVEN = True
 BREAK_EVEN_FACTOR = 1.1  # Move stop to break-even after 110% of target reached
 TICK_SIZE = 0.01  # Minimum price increment
 EXIT_ALL_TIME = "12:55"  # PST Time to exit all positions
-# ZigZag Indicator Configuration
-ZIGZAG_PERCENTAGE = 5.0  # 5% minimum price movement
-ZIGZAG_LOOKBACK = 20     # Number of periods to look back
-LAST_TRADING_DAY = "2025-10-30"
+LAST_TRADING_DAY = "2025-11-06"
 
 # Position Management
-MAX_POSITION_SIZE = 1200  # Maximum shares per position
-MIN_POSITION_SIZE = 280
 POSITION_TIMEOUT = 300    # Maximum time in position (minutes)
-RISK_AMOUNT = 200
-MAX_RISK_AMOUNT = 250
+
 # Logging Configuration
 LOG_LEVEL = "INFO"
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 
-# Simulation Configuration
-DEFAULT_SYMBOL = "SPY"
-SIMULATION_START_TIME = "13:30:00"  # Market open
-SIMULATION_END_TIME = "20:00:00"    # Market close
 
-# Flask
-DEBUG = True
-HOST = '0.0.0.0'
-PORT = 5000
