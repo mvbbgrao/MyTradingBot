@@ -107,11 +107,12 @@ class IntraDayScreenerService:
                 "beta_1_year", "market_cap_basic"
             ],
             "filter": [
-                {"left": "close", "operation": "in_range", "right": [8, 85]},
-                {"left": "ADR", "operation": "egreater", "right": 1},
-                {"left": "EMA20|60", "operation": "eless", "right": "close|60"},
+                {"left": "close", "operation": "in_range", "right": [8, 80]},
                 {"left": "average_volume_10d_calc", "operation": "greater", "right": 2000000},
-                {"left": "EMA50|60", "operation": "eless", "right": "close|60"}
+                {"left": "ADR", "operation": "egreater", "right": 0.8},
+                {"left": "EMA50", "operation": "less", "right": "close"},
+                {"left": "RSI9", "operation": "less", "right": 80},
+                {"left": "EMA20", "operation": "eless", "right": "close"}
             ],
             "filter2": {
                 "operator": "and",
@@ -314,7 +315,7 @@ class IntraDayScreenerService:
                 await self._create_backup()
             
             # Write new tickers
-            with open(self.ticker_file_path, 'w') as f:
+            with open(self.ticker_file_path, 'a') as f:
                 for ticker in tickers:
                     f.write(f"{ticker}\n")
             

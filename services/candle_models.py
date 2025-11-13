@@ -71,6 +71,7 @@ class Candle:
     clv: Optional[float] = None
     delta_proxy: Optional[float] = None
     vwap_delta: Optional[float] = None  # vwap - prev_vwap (requires prev vwap)
+    range_delta: Optional[float] = None  # range - prev_range
     composite_delta: Optional[float] = None  # weighted combo of delta_proxy & vwap_delta
     delta_confidence: Optional[int] = None  # 0–100 confidence in delta_proxy direction
     # Rolling/cached:
@@ -121,6 +122,11 @@ class Candle:
     vol_std_session: Optional[float] = None
     vol_z_session: Optional[float] = None
     session_index: Optional[int] = None       # 0-based index within today's session
+
+    @property
+    def typical_price(self) -> float:
+        """Calculate typical price (HLC/3)"""
+        return (self.high + self.low + self.close) / 3
 
     @property
     def is_upper_wick_long(self) -> bool:

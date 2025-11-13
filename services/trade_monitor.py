@@ -22,7 +22,7 @@ from services.daily_stats_service import DailyStatsService, DailyStats
 from config.settings import (
     EXIT_ALL_TIME, BREAK_EVEN_FACTOR, DATABASE_PATH, DO_BREAK_EVEN, PARTIAL_AT_R, PARTIAL_FRACTION, DO_PARTIAL_TP,
                 BREAK_EVEN_AT_R, BREAK_EVEN_USE_CASH, BREAK_EVEN_UNLOCK_FACTOR, BREAK_EVEN_OFFSET_R,
-                TRAIL_AT_R, EMA_BUFFER_ATR, ATR_MULT, TRAIL_USE_EMA8, TRAIL_USE_ATR, TRAIL_USE_SWING, TRAIL_CHOOSE, USE_LEGACY_TRAIL_LOGIC
+                TRAIL_AT_R, EMA_BUFFER_ATR, ATR_MULT, TRAIL_USE_EMA8, TRAIL_USE_ATR, TRAIL_USE_SWING, TRAIL_CHOOSE, USE_LEGACY_TRAIL_LOGIC, DO_TRAIL
 )
 from services.order_flow_analyzer import EntryQuality
 
@@ -537,31 +537,20 @@ class TradeMonitor:
             if not position.is_active or not hasattr(position, 'current_price') or position.current_price <= 0:
                 return
 
-            current_price = position.current_price
-            # Extract entry candle low from report_bag
-            # entry_candle_low = position.report_bag.get("entry_candle", {}).get("low")
-
-            f = abs(position.entry_price - position.initial_stop_loss)
-            break_even_1 = BREAK_EVEN_FACTOR * f
-            break_even_price_1 = position.entry_price + break_even_1 if position.direction == TradeDirection.LONG else position.entry_price - break_even_1
-
-            if not DO_BREAK_EVEN:
+            r_now = self._current_r_multiple(position)
+            rps = self._risk_per_share(position)
+            if rps <= 0:
                 return
 
-            if position.direction == TradeDirection.LONG and current_price > break_even_price_1:
-                new_trailing_stop = position.entry_price - round(f/2,2)  # Move stop to half the initial risk
-                if position.stop_loss is None or new_trailing_stop > position.stop_loss:
-                    position.stop_loss = new_trailing_stop
-                    self.logger.info(f"Updated trailing stop for {position.symbol} to ${position.stop_loss:.2f}")
-                    # Update in database
-                    await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss)
-                    self.metrics.database_queries += 1
+            if r_now >= 1.25 and (not position.partial_taken_r1_2) :
+                position.partial_taken_r1_2 = True
+                position.stop_loss = (position.entry_price + position.actual_stop_loss) / 2
+                await self.position_repo.reduce_position_quantity(position.request_id, position.quantity, position.stop_loss, position.partial_taken_r1_2)
 
-            # elif position.direction == TradeDirection.SHORT and position.trailing_stop_pct:
-            #     new_trailing_stop = position.lowest_price * (1 + position.trailing_stop_pct / 100)
-            #     if position.stop_loss is None or new_trailing_stop < position.stop_loss:
-            #         position.stop_loss = new_trailing_stop
-            #         self.logger.info(f"Updated trailing stop for {position.symbol} to ${position.stop_loss:.2f}")
+            # if r_now >= 1.6 and (not position.moved_to_breakeven):
+            #     position.moved_to_breakeven = True
+            #     position.stop_loss = self._breakeven_price(position, -0.25)
+            #     await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss, position.moved_to_breakeven)
 
 
 
@@ -616,15 +605,16 @@ class TradeMonitor:
                         if position.stop_loss is None or new_stop < position.stop_loss:
                             position.stop_loss = new_stop
                     position.moved_to_breakeven = True
+                    #TODO: Send exit Stop Oder to broker here
                     await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss, position.moved_to_breakeven)
                     self.metrics.database_queries += 1
 
                     self.logger.info(f"{position.symbol}: moved stop to BE @ {position.stop_loss}")
 
                     # ---------- 3) Trail at 2.0R (EMA8 + 1.5*ATR + optional swing) ----------
-            if r_now >= TRAIL_AT_R:
+            if DO_TRAIL and  r_now >= TRAIL_AT_R:
                 # Pull enough 15m bars to compute ATR & EMA
-
+                self.logger.info(f"{position.symbol}: Trailing started for position at R={r_now:.2f}")
                 try:
                     candles = await self.candlestick_service.get_15min_bars(position.symbol)
                 except Exception:
@@ -1326,7 +1316,7 @@ class TradeMonitor:
             p.quantity -= qty
 
             p.partial_taken_r1_2 = True
-            p.stop_loss = self._breakeven_price(p, offset_r=0.5)
+            p.stop_loss = (p.entry_price + p.actual_stop_loss)/2
             await self.position_repo.reduce_position_quantity(p.request_id, qty, p.stop_loss, p.partial_taken_r1_2)
 
             self.logger.info(f"{p.symbol}: Partial {qty} @ {exit_px} (fraction={fraction})")

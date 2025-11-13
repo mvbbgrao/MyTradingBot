@@ -144,8 +144,7 @@ class SimplifiedCandlestickAnalyzer:
             #   Prev red; current bull with strong body; current body engulfs prev body;
             #   current closes above prev high (continuation context).
             engulf_body = (o <= pc + eps) and (c >= po - eps)
-            if (
-                    is_bear_prev and is_bull_cur and body_ratio >= CONFIRM_BODY_MIN and engulf_body and c > ph - eps and c > vwap - eps and
+            if (is_bear_prev and is_bull_cur and body_ratio >= CONFIRM_BODY_MIN and engulf_body and c > ph - eps and c > vwap - eps and
                     (c - vwap) >= 0.1 * body):
                 return PatternType.BULLISH_ENGULFING_CONT, CandlePattern.STRONG_BULLISH
             # 4) BEARISH_ENGULFING_CONT: prev green; current strong bear; body engulfs; close below prev low
@@ -403,18 +402,26 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
         enhanced_components = dict(base_score.components)
         enhanced_components['candlestick'] = self._score_candlestick_pattern(candlestick_context)
 
-        w = max(0.0, min(0.3, self.pattern_weight))  # cap to 30%
-        c = enhanced_components['candlestick']
-        c_long = max(0.0, min(100.0, c['long']))
-        c_short = max(0.0, min(100.0, c['short']))
-        long_score = base_score.long_score + w * (c_long - base_score.long_score)
-        short_score = base_score.short_score + w * (c_short - base_score.short_score)
-
+        # w = max(0.0, min(0.3, self.pattern_weight))  # cap to 30%
+        # c = enhanced_components['candlestick']
+        # c_long = max(0.0, min(100.0, c['long']))
+        # c_short = max(0.0, min(100.0, c['short']))
+        # long_score = base_score.long_score + w * (c_long - base_score.long_score)
+        # short_score = base_score.short_score + w * (c_short - base_score.short_score)
+        weights = self._get_enhanced_weights()
+        long_score = sum(enhanced_components[key]['long'] * weights.get(key, 0.05)
+                         for key in enhanced_components)
+        short_score = sum(enhanced_components[key]['short'] * weights.get(key, 0.05)
+                          for key in enhanced_components)
         # Optional punch if strong + vol confirmed
         if candlestick_context.with_volume and candlestick_context.confidence_score > 70:
-            if candlestick_context.pattern_strength in (CandlePattern.STRONG_BULLISH, CandlePattern.BULLISH):
+            if candlestick_context.pattern_strength == CandlePattern.STRONG_BULLISH:
+                long_score = min(100.0, long_score * 1.15)
+            elif candlestick_context.pattern_strength == CandlePattern.BULLISH:
                 long_score = min(100.0, long_score * 1.1)
-            elif candlestick_context.pattern_strength in (CandlePattern.STRONG_BEARISH, CandlePattern.BEARISH):
+            elif candlestick_context.pattern_strength == CandlePattern.STRONG_BEARISH:
+                short_score = min(100.0, short_score * 1.15)
+            elif candlestick_context.pattern_strength == CandlePattern.BEARISH:
                 short_score = min(100.0, short_score * 1.1)
         # Also keep them non-negative
         long_score = max(0.0, min(100.0, long_score))
@@ -615,14 +622,14 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
 
     def _get_enhanced_weights(self) -> Dict[str, float]:
         w = {
-            'microstructure': 0.20,
-            'absorption': 0.15,
-            'divergence': 0.12,
-            'momentum': 0.18,
+            'microstructure': 0.23,
+            'absorption': 0.05,
+            'divergence': 0.10,
+            'momentum': 0.17,
             'delta_regime': 0.10,
-            'volume_profile': 0.05,
+            'volume_profile': 0.07,
             'market_structure': 0.05,
-            'candlestick': float(getattr(self, 'pattern_weight', 0.15)),
+            'candlestick': float(getattr(self, 'pattern_weight', 0.23)),
         }
         s = sum(w.values()) or 1.0
         return {k: v / s for k, v in w.items()}

@@ -164,6 +164,8 @@ class ScannerService:
             spy_candles_15min=spy_candles_15min,  # List of Candle objects
             report_bag=report_bag
         )
+
+
         #test_date = datetime.strptime("2025-10-31", "%Y-%m-%d").date()
         todays_candles_15min = [candle for candle in candles_15min if candle.timestamp.date() == pst_time.date()]
         low_of_day = min(candle.low for candle in todays_candles_15min) if len(candles_15min) > 0 else None
@@ -194,15 +196,17 @@ class ScannerService:
             "z_of_analysis_result": of_analysis_result.to_dict() if of_analysis_result else None,
             "z_recom": trade_score.to_dict() if trade_score else None
         })
+        if corr_signal not   in (RelativeStrengthSignal.BEST, RelativeStrengthSignal.BETTER, RelativeStrengthSignal.GOOD ):
+            return do_trade_signal, stop_loss, target_price
         entry_signal_found = False
         signal_found = False
         if trade_score.primary_direction == "long":
-            if trade_score.entry_quality.value >= self.trade_config.entry_quality and trade_score.confidence >= self.trade_config.confidence and trade_score.signal_strength.value > desired_signal_strength:
+            if trade_score.entry_quality.value >= self.trade_config.entry_quality and trade_score.confidence >= self.trade_config.confidence and trade_score.signal_strength.value >= desired_signal_strength:
                 self.logger.info(
                     f"{ticker}: Long Signal - {pst_time.strftime("%Y-%m-%d %H:%M:%S")}  Trade Score: {trade_score.entry_quality.name} - Confidence: {trade_score.confidence} - Signal Strength: {trade_score.signal_strength.name}")
                 signal_found = True
 
-                entry, stop = self.check_entry_on_5min(candles_5min, round(current_candle.atr, 2), report_bag)
+                entry, stop = self.check_entry_on_5min(candles_5min, round(current_candle.atr, 2), desired_signal_strength, report_bag)
                 stop_confluence = self.check_stop_confluence(low_of_day, daily_stats.atr, ib_candle,
                                                                   current_candle.close, stop, report_bag)
                 zone_confluence = self.check_zone_confluence(current_candle, ib_candle, current_candle.close, report_bag)
@@ -227,9 +231,12 @@ class ScannerService:
         report_bag['close_above_vwap'] = close_above_vwap
         if not close_above_vwap:
             all_conditions_met = False
-        # if current_candle.close > current_candle.vwap_upper + 1.1 * (current_candle.vwap_upper - current_candle.vwap) and no_of_today_candles > 4:
-        #     all_conditions_met = False
-        #     report_bag['close_far_above_vwap_double_upper'] = True
+        if current_candle.is_red:
+            report_bag['close_is_red'] = True
+            all_conditions_met = False
+        if current_candle.close > round(current_candle.vwap_upper +  2 * (current_candle.vwap_upper - current_candle.vwap),2 ) and no_of_today_candles > 4:
+            all_conditions_met = False
+            report_bag['close_far_above_vwap_double_upper'] = True
         if ib_candle.is_red:
             if ib_candle.has_upper_wick_long():
                 if current_candle.close < ib_candle.high:
@@ -277,7 +284,7 @@ class ScannerService:
             if body_size == 0:
                 return False
             body_above_ema = body_top - ema39
-            return (body_above_ema / body_size) >= 0.2
+            return (body_above_ema / body_size) >= 0.7
 
         # Condition 2: both open and close above ema39
         if open_ > ema39 and close > ema39:
@@ -286,13 +293,38 @@ class ScannerService:
         # Otherwise, return False
         return False
 
-    def check_entry_on_5min(self, candles_5min: List[Candle], atr_15min, report_bag: dict) -> Tuple[bool, float]:
+    def check_entry_on_5min(self, candles_5min: List[Candle], atr_15min,desired_signal_strength : int,  report_bag: dict) -> Tuple[bool, float]:
         should_enter = False
         stop_loss = 0.0
         if len(candles_5min) < 3:
             report_bag['a_entry_on_5min'] = False
             report_bag['entry_on_5min_reason'] = 'not_enough_candles'
             return should_enter, stop_loss
+
+        last = candles_5min[-1]
+        todays_candles_5min = [candle for candle in candles_5min if candle.timestamp.date() ==  datetime.now().date()]
+
+        # prev = candles_5min[-2]
+        # if len(todays_candles_5min) <= 6:
+        #     if not (last.is_z_bull_bar and prev.is_z_bull_bar):
+        #         report_bag['a_entry_on_5min'] = False
+        #         report_bag['entry_on_5min_reason'] = 'not_two_consecutive_bull_bars'
+        #         return should_enter, stop_loss
+        last_three = todays_candles_5min[-3:] if len(todays_candles_5min) >= 3 else todays_candles_5min
+        has_zbottom = any(
+            getattr(c, "zSignal", None) and c.zSignal.signal_type == ZigZagSignalType.BOTTOM and c.is_strong_bull_bar
+            for c in last_three
+        )
+
+        has_consecutive_zbars = any(
+            last_three[i].is_z_bull_bar and last_three[i - 1].is_z_bull_bar
+            for i in range(1, len(last_three))
+        )
+        if len(todays_candles_5min) <= 6:
+            if not (has_zbottom or has_consecutive_zbars):
+                report_bag['a_entry_on_5min'] = False
+                report_bag['entry_on_5min_reason'] = 'no_two_consecutive_bull_bars'
+                return should_enter, stop_loss
 
         ofa_5min_1 = EnhancedOrderFlowAnalyzer()
         result_minus2 = ofa_5min_1.analyze_order_flow_pattern(candles_5min[:-2])
@@ -309,7 +341,7 @@ class ScannerService:
         if any(
                 s.entry_quality.value >= self.trade_config.entry_quality
                 and s.confidence >= self.trade_config.confidence
-                and s.signal_strength.value > self.trade_config.signal_strength
+                and s.signal_strength.value >= desired_signal_strength
                 for s in scores
         ):
             should_enter = True
@@ -325,8 +357,8 @@ class ScannerService:
         last_three = candles_5min[-3:]
         low_15min = min(c.low for c in last_three)
         entry = max(c.close for c in last_three)
-        if entry - low_15min <= 1.05 * atr_15min:
-            stop_loss = min(low_15min, entry - 1.05 * round(atr_15min,2))
+        if round(entry - low_15min,2)  <= round(1.06 * atr_15min,2):
+            stop_loss = low_15min - 1* TICK_SIZE
             report_bag['stop_loss_rule'] = 'low_15min'
             report_bag['stop_loss_value'] = stop_loss
         else:
@@ -338,7 +370,7 @@ class ScannerService:
         if len(last_three) != 3:
             report_bag['stop_loss_rule'] = 'invalid_length'
             raise ValueError(f"Expected exactly 3 candles, got {len(last_three)}")
-
+        entry = max(c.close for c in last_three)
         for c in last_three:
             if c.zSignal and c.zSignal.signal_type == ZigZagSignalType.BOTTOM:
                 report_bag['stop_loss_rule'] = 'zigzag_bottom'
@@ -348,8 +380,14 @@ class ScannerService:
         for c in reversed(last_three):
             if c.is_strong_bull_bar is True:
                 report_bag['stop_loss_rule'] = 'strong_bull_bar'
-                report_bag['stop_loss_value'] = c.low
-                return c.low
+                if entry - c.low  <= 0.5 * c.atr:
+                    report_bag['stop_loss_value'] = entry - 0.5 * c.atr
+                    return entry - 0.5 * c.atr
+                else:
+                    report_bag['stop_loss_value'] = c.low
+                    return c.low
+
+
 
         for i in range(2, 0, -1):
             if last_three[i].is_bull_bar and last_three[i - 1].is_bull_bar:
@@ -394,7 +432,7 @@ class ScannerService:
         proj_high_atr = low_of_day + atr_floor_mult * daily_atr
         projected_high = proj_high_ib #min(proj_high_ib, proj_high_atr)
 
-        target = entry + 1.75 * (entry - stop_loss)
+        target = entry + 1.5 * (entry - stop_loss)
 
         report_bag['stop_confluence_proj_high_ib'] = proj_high_ib
         report_bag['stop_confluence_proj_high_atr'] = proj_high_atr

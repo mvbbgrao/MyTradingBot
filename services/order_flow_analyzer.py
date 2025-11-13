@@ -8,7 +8,7 @@ import math
 from enum import Enum
 from zoneinfo import ZoneInfo
 from services.candle_models import Candle
-
+from config.settings import USE_GPTED_VP_ANALYSIS
 
 # ===================== Enums & DTOs =====================
 
@@ -274,14 +274,15 @@ class OrderFlowAnalyzer:
     def _safe_range(c: Candle) -> float:
         return max(c.high - c.low, 1e-9)
 
-    @staticmethod
-    def _clv(c: Candle) -> float:
-        """Enhanced CLV with doji handling"""
+    def _clv(self, c: Candle) -> float:
+        """
+        Close Location Value: normalized close within range [-1, +1].
+        +1 if close = high, -1 if close = low.
+        """
         rng = c.high - c.low
         if rng < 1e-9:
             return 0.0
-        body_mid = (c.open + c.close) / 2.0
-        return (2 * body_mid - c.high - c.low) / rng
+        return ((c.close - c.low) - (c.high - c.close)) / rng
 
     @staticmethod
     def _linreg_slope(vals: List[float]) -> float:
@@ -308,18 +309,20 @@ class OrderFlowAnalyzer:
         setattr(c, "buying_pressure", max(0.0, min(1.0, (c.close - c.low) / rng)))
 
     def _calculate_vwap_delta(self, c: Candle) -> float:
+        """
+        Improved VWAP-based delta proxy.
+        Measures how close the close is relative to VWAP, scaled by volume.
+        Positive if close > vwap (buying pressure), negative if below.
+        """
         if not c.volume:
             return 0.0
+        if not hasattr(c, "vwap") or c.vwap is None:
+            return 0.0
+        diff = (c.close - c.vwap)
         rng = self._safe_range(c)
-        if c.close > c.open:
-            buy_ratio = 0.5 + (c.close - c.open) / (2 * rng)
-        elif c.close < c.open:
-            buy_ratio = 0.5 - (c.open - c.close) / (2 * rng)
-        else:
-            buy_ratio = 0.5
-        buy_vol = (c.volume or 0.0) * buy_ratio
-        sell_vol = (c.volume or 0.0) * (1 - buy_ratio)
-        return buy_vol - sell_vol
+        # normalize distance to ±1 range (capped)
+        norm = max(-1.0, min(1.0, diff / (rng or 1e-9)))
+        return norm * (c.volume or 0.0)
 
     def _calculate_delta_confidence_bar(self, c: Candle) -> float:
         """Per-bar confidence in delta (0..1)."""
@@ -336,10 +339,35 @@ class OrderFlowAnalyzer:
         return min(1.0, confidence)
 
     def _enrich_delta_calculations(self, c: Candle) -> None:
+        """
+        Compute multiple delta proxies:
+        - delta_proxy: CLV × Volume (your existing proxy)
+        - vwap_delta:  (Close - VWAP) normalized × Volume  (0 if no VWAP)
+        - range_delta: Close location in bar range [-1,+1] × Volume
+        - composite_delta: weighted blend (stable across wick-heavy bars)
+        """
+        # --- CLV-based (your existing) ---
         setattr(c, "clv", self._clv(c))
-        setattr(c, "delta_proxy", c.clv * (c.volume or 0.0))
-        setattr(c, "vwap_delta", self._calculate_vwap_delta(c))
-        setattr(c, "composite_delta", (c.delta_proxy * 0.4 + c.vwap_delta * 0.6))
+        clv_delta = (c.clv or 0.0) * (c.volume or 0.0)
+
+        # --- VWAP-based (if vwap is present) ---
+        vwap_delta = self._calculate_vwap_delta(c)  # your (corrected) implementation
+
+        # --- Range-position delta: close vs low/high, normalized to [-1, +1] ---
+        rng = self._safe_range(c)
+        pos = ((c.close - c.low) / rng) * 2.0 - 1.0  # [-1,+1], guards via _safe_range
+        range_delta = pos * (c.volume or 0.0)
+
+        # --- Composite: blend for robustness ---
+        composite = 0.4 * clv_delta + 0.4 * vwap_delta + 0.2 * range_delta
+
+        # Stash
+        setattr(c, "delta_proxy", clv_delta)
+        setattr(c, "vwap_delta", vwap_delta)
+        setattr(c, "range_delta", range_delta)
+        setattr(c, "composite_delta", composite)
+
+        # Keep your bar-level confidence calc (it will now see range_delta too if you reference it)
         setattr(c, "delta_confidence", self._calculate_delta_confidence_bar(c))
 
     def _enrich_volume_context(self, candles: List[Candle], i: int) -> None:
@@ -429,7 +457,7 @@ class OrderFlowAnalyzer:
             sd = statistics.pstdev(vols) if len(vols) > 1 else 0.0
             vol_z = ((c.volume or 0.0) - mu) / (sd or 1e-9)
 
-            cum += (c.delta_proxy or 0.0)
+            cum += (getattr(c, 'composite_delta', getattr(c, 'delta_proxy', 0.0)) or 0.0)
 
             setattr(c, "cum_delta_session", cum)
             setattr(c, "cum_delta", cum)  # generic fallback
@@ -875,12 +903,18 @@ class OrderFlowAnalyzer:
         c1, c2 = candles[-2], candles[-1]
         bear_then_bull = (c1.close < c1.open) and (c2.close > c2.open)
         bull_then_bear = (c1.close > c1.open) and (c2.close < c2.open)
-        if bear_then_bull and c2.close > c1.high and (c2.volume or 0) >= (c1.volume or 0):
-            patterns.append({'pattern': 'two_bar_bullish_reversal', 'confidence': 88,
-                             'description': 'Strong bullish reversal'})
-        if bull_then_bear and c2.close < c1.low and (c2.volume or 0) >= (c1.volume or 0):
-            patterns.append({'pattern': 'two_bar_bearish_reversal', 'confidence': 88,
-                             'description': 'Strong bearish reversal'})
+        if bear_then_bull and c2.close > c1.high :
+            if (c2.volume or 0) >= (c1.volume or 0):
+                patterns.append({'pattern': 'two_bar_bullish_reversal', 'confidence': 88, 'description': 'Strong bullish reversal'})
+            else:
+                patterns.append(
+                    {'pattern': 'two_bar_bullish_reversal', 'confidence': 65, 'description': 'Strong bullish reversal'})
+
+        if bull_then_bear and c2.close < c1.low :
+            if (c2.volume or 0) >= (c1.volume or 0):
+                patterns.append({'pattern': 'two_bar_bearish_reversal', 'confidence': 88, 'description': 'Strong bearish reversal'})
+            else:
+                patterns.append({'pattern': 'two_bar_bearish_reversal', 'confidence': 65, 'description': 'Strong bearish reversal'})
 
         # Momentum flags (3 bars)
         if n >= 3:
@@ -897,12 +931,16 @@ class OrderFlowAnalyzer:
             prior_highs = [x.high for x in candles[-5:-2]]
             prior_lows  = [x.low  for x in candles[-5:-2]]
             c1, c2 = candles[-2], candles[-1]
-            if prior_highs and c1.high > max(prior_highs) and c2.close < c1.low and (c2.volume or 0) >= (c1.volume or 0):
-                patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 80,
-                                 'description': 'Failed upside breakout with bearish reversal'})
-            if prior_lows  and c1.low  < min(prior_lows)  and c2.close > c1.high and (c2.volume or 0) >= (c1.volume or 0):
-                patterns.append({'pattern': 'failed_breakout_bullish_reversal', 'confidence': 80,
-                                 'description': 'Failed downside breakout with bullish reversal'})
+            if prior_highs and c1.high > max(prior_highs) and c2.close < c1.low :
+                if (c2.volume or 0) >= (c1.volume or 0):
+                    patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 80, 'description': 'Failed upside breakout with bearish reversal'})
+                else:
+                    patterns.append({'pattern': 'failed_breakout_bearish_reversal', 'confidence': 60, 'description': 'Failed upside breakout with bearish reversal'})
+            if prior_lows  and c1.low  < min(prior_lows)  and c2.close > c1.high :
+                if (c2.volume or 0) >= (c1.volume or 0):
+                    patterns.append({'pattern': 'failed_breakout_bullish_reversal', 'confidence': 80, 'description': 'Failed downside breakout with bullish reversal'})
+                else:
+                    patterns.append({'pattern': 'failed_breakout_bullish_reversal', 'confidence': 60, 'description': 'Failed downside breakout with bullish reversal'})
 
         return max(patterns, key=lambda x: x['confidence']) if patterns else {'pattern': 'none', 'confidence': 0}
 
@@ -928,20 +966,28 @@ class OrderFlowAnalyzer:
 
     # -------- confidence components --------
     def _calculate_delta_agreement(self, c: Candle) -> float:
-        if not (hasattr(c, 'delta_proxy') and hasattr(c, 'vwap_delta')):
-            return 50.0
-        dp = getattr(c, 'delta_proxy', 0.0) or 0.0
-        vd = getattr(c, 'vwap_delta', 0.0) or 0.0
-        if dp * vd > 0:
-            smaller = min(abs(dp), abs(vd))
-            larger = max(abs(dp), abs(vd)) or 1.0
-            magnitude_agreement = (smaller / larger)
-            score = 60.0 + magnitude_agreement * 40.0
-        else:
-            score = 20.0
-            if abs(dp - vd) < (getattr(c, 'volume', 0.0) or 0.0) * 0.1:
-                score = 40.0
-        return score
+        dp = float(getattr(c, 'delta_proxy', 0.0) or 0.0)
+        vd = float(getattr(c, 'vwap_delta', 0.0) or 0.0)
+        rd = float(getattr(c, 'range_delta', dp) or 0.0)  # use range_delta, fallback to dp
+        cd = float(getattr(c, 'composite_delta', 0.5 * dp + 0.5 * vd))
+
+        def _pair_agree(a, b) -> float:
+            if a == 0.0 and b == 0.0:
+                return 0.5
+            if a * b > 0:
+                mn = min(abs(a), abs(b));
+                mx = max(abs(a), abs(b)) or 1.0
+                return 0.6 + 0.4 * (mn / mx)
+            denom = (abs(a) + abs(b)) or 1.0
+            return 0.5 if (abs(a - b) / denom) < 0.25 else 0.25
+
+        p1 = _pair_agree(dp, vd)
+        p2 = _pair_agree(dp, rd)
+        p3 = _pair_agree(vd, rd)
+        comp_align = _pair_agree(cd, (dp + vd + rd) / 3.0)
+
+        score = 100.0 * (0.45 * p1 + 0.25 * p2 + 0.20 * p3 + 0.10 * comp_align)
+        return max(0.0, min(100.0, score))
 
     def _calculate_price_action_clarity(self, c: Candle) -> float:
         score = 0.0
@@ -1014,33 +1060,196 @@ class OrderFlowAnalyzer:
         avg_range = sum((getattr(c, 'range', c.high - c.low)) for c in candles) / len(candles)
         return slope / (avg_range or 1.0)
 
-    def _identify_key_levels(self, candles: List[Candle]) -> dict:
-        if not candles:
-            return {'support': 0.0, 'resistance': 0.0}
-        highs = [c.high for c in candles]
-        lows = [c.low for c in candles]
-        resistance = max(highs[-8:]) if len(highs) >= 8 else max(highs)
-        support = min(lows[-8:]) if len(lows) >= 8 else min(lows)
-        return {'support': support, 'resistance': resistance}
+    def _identify_key_levels(self, candles: List['Candle']) -> dict:
+        """
+        Robust support/resistance detection:
+          - find swing pivots,
+          - cluster nearby levels (ATR-scaled tolerance),
+          - score by touches + recency,
+          - return nearest strong support below and resistance above the last close.
 
-    def _calculate_market_structure_score(self, c: Candle, prev_candles: Optional[List[Candle]] = None) -> float:
-        if not prev_candles or len(prev_candles) < 8:
+        Returns:
+          {
+            'support': float,
+            'resistance': float,
+            'support_strength': float,
+            'resistance_strength': float,
+            'method': 'pivot_cluster',
+          }
+        Falls back to rolling min/max if insufficient pivots.
+        """
+        out = {'support': 0.0, 'resistance': 0.0, 'support_strength': 0.0, 'resistance_strength': 0.0,
+               'method': 'fallback'}
+        n = len(candles)
+        if n < 10:
+            # Thin data → fallback to simple min/max excluding last bar to avoid peeking
+            highs = [c.high for c in candles[:-1]] or [candles[-1].high]
+            lows = [c.low for c in candles[:-1]] or [candles[-1].low]
+            out['resistance'] = max(highs)
+            out['support'] = min(lows)
+            return out
+
+        last = candles[-1]
+        last_close = last.close
+        atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
+        atr = atr or max(1e-3, (max(c.high for c in candles) - min(c.low for c in candles)) / 200.0)
+
+        # 1) Pivots (don’t peek: the finder already enforces a right window)
+        piv_hi, piv_lo = self._find_pivots(candles, left=3, right=3)
+
+        # If still nothing, fallback
+        if not piv_hi and not piv_lo:
+            highs = [c.high for c in candles[:-1]] or [candles[-1].high]
+            lows = [c.low for c in candles[:-1]] or [candles[-1].low]
+            out['resistance'] = max(highs)
+            out['support'] = min(lows)
+            return out
+
+        # 2) Seed weights:
+        #    - Give each pivot a base weight of 1.0
+        #    - If the bar is a wide-range bar (range > 1.25*ATR), boost slightly
+        def _wrb_weight(i):
+            c = candles[i]
+            rng = max(c.high - c.low, 1e-9)
+            return 1.2 if rng > 1.25 * atr else 1.0
+
+        hi_levels = [(p, i, _wrb_weight(i)) for (p, i) in piv_hi]
+        lo_levels = [(p, i, _wrb_weight(i)) for (p, i) in piv_lo]
+
+        # 3) Cluster with ATR-based tolerance (tight for liquid names; relax if ATR small)
+        tol = max(atr * 0.25, last_close * 0.0008)  # ~0.08% floor
+        hi_clusters = self._cluster_levels(hi_levels, tol=tol)
+        lo_clusters = self._cluster_levels(lo_levels, tol=tol)
+
+        # 4) Score clusters (touch count + recency)
+        hi_scored = self._score_clusters(hi_clusters, last_idx=n - 1, atr=atr, decay=0.985)
+        lo_scored = self._score_clusters(lo_clusters, last_idx=n - 1, atr=atr, decay=0.985)
+
+        # 5) Select the nearest *strong* levels around price
+        #    Prefer strongest among a small band above/below last_close
+        res_cands = [cl for cl in hi_scored if cl['price'] >= last_close]
+        sup_cands = [cl for cl in lo_scored if cl['price'] <= last_close]
+
+        # If none on one side, take strongest overall from that side
+        best_res = res_cands[0] if res_cands else (hi_scored[0] if hi_scored else None)
+        best_sup = sup_cands[-1] if sup_cands else (lo_scored[0] if lo_scored else None)
+
+        if best_res:
+            out['resistance'] = float(best_res['price'])
+            out['resistance_strength'] = float(best_res['score'])
+        if best_sup:
+            out['support'] = float(best_sup['price'])
+            out['support_strength'] = float(best_sup['score'])
+
+        out['method'] = 'pivot_cluster'
+        return out
+
+    def _range_position_between_levels(self, price: float, support: float, resistance: float) -> float:
+        """
+        Map price into [-1, +1] between support and resistance.
+          -1.0  => exactly at support
+          +1.0  => exactly at resistance
+           0.0  => mid between the two
+        If levels are invalid or equal, returns 0.0 (neutral).
+        """
+        if support is None or resistance is None:
+            return 0.0
+        if resistance <= support:
+            return 0.0
+        return ((price - support) / (resistance - support)) * 2.0 - 1.0
+
+    def _calculate_market_structure_score(self, c, prev_candles=None) -> float:
+        """
+        Returns 0..100. Higher => structure is clearer/actionable.
+        Considers trend, S/R strength, proximity (in ATR), edge vs mid, and breakout state.
+        """
+        if not prev_candles or len(prev_candles) < 12:
             return 50.0
-        score = 50.0
-        trend = self._identify_trend(prev_candles[-8:])
-        levels = self._identify_key_levels(prev_candles)
-        atr = getattr(c, 'atr', None) or self._calculate_simple_atr(prev_candles)
-        at_support = bool(atr) and abs(c.low - levels['support']) < atr * 0.3
-        at_resistance = bool(atr) and abs(c.high - levels['resistance']) < atr * 0.3
 
-        if trend == 'up' and c.close > c.open: score += 30.0
-        elif trend == 'down' and c.close < c.open: score += 30.0
-        elif trend == 'range': score += 15.0
-        else: score -= 10.0
+        candles = prev_candles
+        atr = getattr(c, 'atr', None) or self._calculate_simple_atr(candles)
+        atr = atr or max(1e-3, (max(x.high for x in candles) - min(x.low for x in candles)) / 200.0)
 
-        if at_support: score += 20.0
-        if at_resistance: score += 20.0
-        return min(100.0, score)
+        # 1) Trend
+        trend = self._identify_trend(candles[-12:])
+        base = 50.0
+        if trend == 'up':
+            base += 12.0
+        elif trend == 'down':
+            base += 12.0
+        else:
+            base += 5.0  # range still gives some structure
+
+        # 2) Key levels (pivot/cluster)
+        levels = self._identify_key_levels(candles)  # returns support/resistance + strengths
+        sup = levels.get('support')
+        res = levels.get('resistance')
+        sup_strength = float(levels.get('support_strength', 0.0) or 0.0)
+        res_strength = float(levels.get('resistance_strength', 0.0) or 0.0)
+
+        # 3) Proximity in ATRs
+        d_sup = abs(c.low - sup) / atr if sup is not None else 9.99
+        d_res = abs(c.high - res) / atr if res is not None else 9.99
+
+        # 4) Position within the S/R range (-1=at support, +1=at resistance)
+        pos = self._range_position_between_levels(c.close, sup, res) if (sup is not None and res is not None) else 0.0
+
+        # 5) Mid-range penalty & edge bonuses
+        # Mid region = within ~20% of the center of the S/R band
+        mid_penalty = 0.0
+        if -0.2 <= pos <= 0.2:
+            # sitting in the middle of the box → structure less actionable
+            mid_penalty = 8.0
+
+        edge_bonus = 0.0
+        # Near edges (within 0.5 ATR): boost because decisions are clearer
+        if d_sup < 0.5:
+            edge_bonus += 6.0 + min(6.0, sup_strength / 10.0)
+        if d_res < 0.5:
+            edge_bonus += 6.0 + min(6.0, res_strength / 10.0)
+
+        # 6) Breakout logic (beyond a small buffer)
+        breakout_bonus = 0.0
+        breakout_buffer = 0.25 * atr  # tiny buffer to avoid tagging wicks
+        is_breakout_up = (res is not None) and (c.close > res + breakout_buffer)
+        is_breakout_dn = (sup is not None) and (c.close < sup - breakout_buffer)
+
+        if is_breakout_up or is_breakout_dn:
+            # Structure becomes clearer when the box resolves.
+            breakout_bonus = 10.0
+            # If the breakout aligns with trend, add a bit more clarity.
+            if (trend == 'up' and is_breakout_up) or (trend == 'down' and is_breakout_dn):
+                breakout_bonus += 5.0
+
+        # 7) Directional caution: pushing into resistance on a strong bull bar is still “structured”
+        # but risky; damp a little. Similarly for pushing into support on a strong bear bar.
+        if d_res < 0.5 and (c.close > c.open):
+            base -= 4.0
+        if d_sup < 0.5 and (c.close < c.open):
+            base -= 4.0
+
+        # 8) Combine
+        score = base + edge_bonus + breakout_bonus - mid_penalty
+
+        # Clamp and persist context for debugging / audits
+        score = float(min(100.0, max(0.0, score)))
+        setattr(c, "market_structure_context", {
+            "trend": trend,
+            "support": sup,
+            "resistance": res,
+            "support_strength": sup_strength,
+            "resistance_strength": res_strength,
+            "atr": atr,
+            "d_sup_atr": d_sup,
+            "d_res_atr": d_res,
+            "pos_between_levels": pos,
+            "edge_bonus": edge_bonus,
+            "mid_penalty": mid_penalty,
+            "breakout_bonus": breakout_bonus,
+            "base": base,
+            "final_score": score,
+        })
+        return score
 
     def _calculate_session_score(self, c: Candle) -> float:
         score = 50.0
@@ -1131,12 +1340,79 @@ class OrderFlowAnalyzer:
         below_vwap_vol = sum(c.volume or 0 for c in recent if c.close < c.vwap)
         ratio = above_vwap_vol / (below_vwap_vol or 1.0)
         if ratio > 1.5:
-            return {'type': 'bullish', 'ratio': ratio, 'vwap': candles[-1].vwap}
+            return {'type': 'bullish', 'ratio': ratio, 'vwap': vwap}
         elif ratio < 0.67:
-            return {'type': 'bearish', 'ratio': ratio, 'vwap': candles[-1].vwap}
+            return {'type': 'bearish', 'ratio': ratio, 'vwap': vwap}
         else:
-            return {'type': 'balanced', 'ratio': ratio, 'vwap': candles[-1].vwap}
+            return {'type': 'balanced', 'ratio': ratio, 'vwap': vwap}
 
+    def _analyze_volume_profile_v2(self, candles: List[Candle]) -> Dict[str, Any]:
+        """
+        Analyze intraday volume distribution vs the *current session VWAP*.
+        Uses each candle's precalculated `c.vwap` only to obtain the latest session VWAP.
+        Classification is based on comparing closes to a single baseline: the latest session VWAP.
+        """
+        if not candles:
+            return {'type': 'insufficient_data'}
+
+        # --- Session selection ---------------------------------------------------
+        # Use the session of the last candle (same trading date). If you want "rolling N",
+        # replace this with candles[-lookback:].
+        last = candles[-1]
+        session_date = last.timestamp.date()
+        recent = [c for c in candles if c.timestamp.date() == session_date]
+
+        session_vwap = last.vwap
+        if session_vwap is None or not math.isfinite(session_vwap):
+            return {'type': 'no_vwap', 'sample_size': len(recent)}
+
+        # --- Split volume above/below the *same* VWAP baseline -------------------
+        above = below = equal = 0.0
+        for c in recent:
+            vol = float(c.volume or 0.0)
+            if vol <= 0:
+                continue
+            if c.close > c.vwap:
+                above += vol
+            elif c.close < c.vwap:
+                below += vol
+            else:
+                equal += vol
+
+        # Distribute exact-equals neutrally
+        half = equal * 0.5
+        above += half
+        below += half
+
+        total = above + below
+        if total <= 0:
+            return {'type': 'no_volume', 'sample_size': len(recent), 'vwap': session_vwap}
+
+        # Metrics
+        eps = 1e-8
+        ratio = above / max(below, eps)  # >= 0
+        imbalance = (above - below) / max(total, eps)  # [-1, 1]
+        strength = min(1.0, max(0.0, abs(imbalance)))  # [0, 1]
+
+        # Regime with neutral band around 1.0
+        neutral_ratio = 1.1 if last.timeframe == 15 else 1.3
+        upper, lower = neutral_ratio, 1.0 / neutral_ratio
+        if ratio > upper:
+            vtype = 'bullish'
+        elif ratio < lower:
+            vtype = 'bearish'
+        else:
+            vtype = 'balanced'
+
+        return {
+            'type': vtype,
+            'ratio': float(ratio),
+            'imbalance': float(imbalance),
+            'strength': float(strength),
+            'vwap': float(session_vwap),
+            'sample_size': len(recent),
+            'session_date': str(session_date),
+        }
     def _detect_order_flow_imbalance(self, candles: List[Candle], delta_field: str) -> Optional[Dict[str, Any]]:
         if len(candles) < 3:
             return None
@@ -1170,8 +1446,9 @@ class OrderFlowAnalyzer:
             self._enrich_delta_calculations(c)
 
     def _get_delta_field(self, delta_type: str) -> str:
-        if delta_type == 'vwap': return 'vwap_delta'
-        if delta_type == 'proxy': return 'delta_proxy'
+        if delta_type == 'vwap':   return 'vwap_delta'
+        if delta_type == 'proxy':  return 'delta_proxy'
+        if delta_type == 'range':  return 'range_delta'  # <-- new
         return 'composite_delta'
 
     def analyze_order_flow_pattern(
@@ -1512,6 +1789,64 @@ class OrderFlowAnalyzer:
         if len(candles) < 2: return False
         return (candles[-1].close > candles[-2].close) if direction == 'bullish' else (candles[-1].close < candles[-2].close)
 
+    def _vwap_band_refs(self, c):
+        """
+        Returns (mid, +1σ, -1σ, +2σ, -2σ) from a candle.
+        Supports either explicit band fields or a vwap_std fallback.
+        """
+        mid = c.vwap
+        if mid is None:
+            return None
+
+        # Try explicit bands first
+        u1 = getattr(c, 'vwap_upper', None)
+        l1 = getattr(c, 'vwap_lower', None)
+
+        u2 = u1 + (u1 - mid)
+        l2 = l1 - (mid - l1)
+
+        if all(x is not None for x in (u1, l1, u2, l2)):
+            return mid, u1, l1, u2, l2
+
+        return None  # no bands available
+
+    def _classify_close_vs_vwap(self, candle) -> Dict[str, str]:
+        """
+        Bucket the candle close relative to VWAP bands.
+        Returns:
+          {
+            'bucket': 'inside_1s'|'between_1s_2s_above'|'between_1s_2s_below'|
+                      'above_2s'|'below_2s'|'at_vwap'|'no_bands',
+            'z_hint': '0..1'|'1..2'|'>2'|'n/a'
+          }
+        """
+        bands = self._vwap_band_refs(candle)
+        if not bands:
+            return {'bucket': 'no_bands', 'z_hint': 'n/a'}
+
+        mid, u1, l1, u2, l2 = bands
+        px = candle.close
+        eps = 1e-8
+
+        if abs(px - mid) <= eps:
+            return {'bucket': 'at_vwap', 'z_hint': '0'}
+
+        # Above side
+        if px > mid:
+            if px <= u1 + eps:
+                return {'bucket': 'inside_1s', 'z_hint': '0..1'}
+            elif px <= u1 + ((u2-u1)*0.75) + eps:
+                return {'bucket': 'between_1s_2s_above', 'z_hint': '1..2'}
+            else:
+                return {'bucket': 'above_2s', 'z_hint': '>2'}
+
+        # Below side
+        if px >= l1 - eps:
+            return {'bucket': 'inside_1s', 'z_hint': '0..1'}
+        elif px >= l1 -((l1-l2)*0.75) - eps:
+            return {'bucket': 'between_1s_2s_below', 'z_hint': '1..2'}
+        else:
+            return {'bucket': 'below_2s', 'z_hint': '>2'}
     def _score_microstructure_pattern(self, pattern: str, confidence: int) -> Dict[str, float]:
         conf_factor = confidence / 100.0
 
@@ -1630,7 +1965,77 @@ class OrderFlowAnalyzer:
         else:
             return {'long': 35.0, 'short': 35.0}
 
+    def _score_vwap_band_context(self, candles: List) -> Dict[str, float]:
+        """
+        Score long/short (0..100) from where the last close sits vs VWAP bands,
+        with small trend-aware nudges using VWAP slope.
+        """
+
+        if not candles:
+            return {'long': 30.0, 'short': 30.0}
+        last = candles[-1]
+        session_date = last.timestamp.date()
+        recent = [c for c in candles if c.timestamp.date() == session_date]
+        if len(recent) <= 5:
+            return {'long': 30.0, 'short': 30.0}
+
+        bands = self._vwap_band_refs(last)
+        if not bands:
+            return {'long': 30.0, 'short': 30.0}
+
+        mid, u1, l1, u2, l2 = bands
+        px = last.close
+        eps = 1e-8
+
+        # Baseline mapping by bucket
+        bucket = self._classify_close_vs_vwap(last)['bucket']
+        BASE = 35.0
+        long_score = short_score = BASE
+
+        if bucket == 'inside_1s' or bucket == 'at_vwap':
+            long_score, short_score = 35.0, 35.0
+        elif bucket == 'between_1s_2s_above':
+            long_score, short_score = 45.0, 25.0
+        elif bucket == 'between_1s_2s_below':
+            long_score, short_score = 25.0, 45.0
+        elif bucket == 'above_2s':
+            # extreme: prefer fade unless strong trend
+            long_score, short_score = 25.0, 50.0
+        elif bucket == 'below_2s':
+            long_score, short_score = 50.0, 25.0
+        else:
+            long_score, short_score = 30.0, 30.0
+
+        # Trend nudge: VWAP slope from last 5 candles
+        slope = None
+        vwaps = [c.vwap for c in candles[-5:] if getattr(c, 'vwap', None) is not None]
+        if len(vwaps) >= 2:
+            slope = vwaps[-1] - vwaps[0]
+
+        if slope is not None:
+            # If slope up, boost longs and temper short fades; mirror if down
+            if slope > 0:
+                long_score += 5.0
+                short_score -= 5.0
+                # But if we're >2σ above, don't over-bull — cap the nudge
+                if bucket == 'above_2s':
+                    long_score -= 3.0  # still stretched
+            elif slope < 0:
+                long_score -= 5.0
+                short_score += 5.0
+                if bucket == 'below_2s':
+                    short_score -= 3.0  # stretched even if trend down → expect bounces
+
+        # Clamp
+        clamp = lambda x: float(max(0.0, min(100.0, x)))
+        return {'long': clamp(long_score), 'short': clamp(short_score)}
     def _score_volume_profile_pattern(self, candles: List[Candle]) -> Dict[str, float]:
+        if USE_GPTED_VP_ANALYSIS :
+            return self._score_volume_profile_pattern_v2(candles)
+        else:
+            return self._score_volume_profile_pattern_v1(candles)
+
+    def _score_volume_profile_pattern_v1(self, candles: List[Candle]) -> Dict[str, float]:
         profile = self._analyze_volume_profile(candles)
         if not profile:
             return {'long': 30.0, 'short': 30.0}
@@ -1646,6 +2051,65 @@ class OrderFlowAnalyzer:
         else:
             return {'long': 35.0, 'short': 35.0}
 
+    def _score_volume_profile_pattern_v2(self, candles: List[Candle]) -> Dict[str, float]:
+        """
+        Convert volume-profile analysis into long/short scores (0..100).
+        Uses 'strength' (0..1) for stability; gently tilts by where price sits vs VWAP now.
+        """
+        prof = self._analyze_volume_profile_v2(candles)
+        DEFAULT = {'long': 30.0, 'short': 30.0}
+
+        if not prof or prof.get('type') in ('insufficient_data', 'no_volume', 'no_vwap', None):
+            return DEFAULT
+
+        vtype = prof['type']
+        ratio = float(prof.get('ratio', 1.0))
+        strength = float(prof.get('strength', 0.0))
+        sample_sz = int(prof.get('sample_size', 0))
+        vwap = prof.get('vwap', None)
+
+        # Confidence dampener for tiny samples
+        min_sample = 3 if candles[-1].timeframe == 15 else 6
+        if sample_sz < min_sample:
+            strength *= 0.7
+
+        # Base mapping
+        BASE = 35.0  # neutral baseline per side
+        BONUS = 25.0  # max add on favored side
+        PENALTY = 15.0  # max subtract on unfavored side
+
+        if vtype == 'bullish':
+            long_score = BASE + strength * BONUS
+            short_score = BASE - strength * PENALTY
+        elif vtype == 'bearish':
+            long_score = BASE - strength * PENALTY
+            short_score = BASE + strength * BONUS
+        else:
+            long_score = short_score = BASE
+
+        # Decisive ratio nudge
+        decisive = (ratio > 1.8) or (ratio < 1 / 1.8)
+        if decisive:
+            if vtype == 'bullish':
+                long_score += 3.0
+                short_score -= 2.0
+            elif vtype == 'bearish':
+                long_score -= 2.0
+                short_score += 3.0
+
+        # Micro-context tilt: where is last close vs session VWAP?
+        if vwap is not None and candles:
+            last_close = candles[-1].close
+            if last_close > vwap:
+                long_score += 2.0
+                short_score -= 2.0
+            elif last_close < vwap:
+                long_score -= 2.0
+                short_score += 2.0
+
+        # Clamp
+        clamp = lambda x: float(max(0.0, min(100.0, x)))
+        return {'long': clamp(long_score), 'short': clamp(short_score)}
     def _is_at_support(self, candles: List[Candle]) -> bool:
         if len(candles) < 8:
             return False
@@ -2152,6 +2616,83 @@ class OrderFlowAnalyzer:
             stop_strategy=stop_strategy,
             target_strategy=target_strategy
         )
+
+    def _find_pivots(self, candles, left: int = 3, right: int = 3):
+        """
+        Return lists of pivot highs and pivot lows as (price, index) tuples.
+        A pivot high at i is the highest high in [i-left, i+right]; similarly for pivot low.
+        We require a full right window -> avoids peeking.
+        """
+        piv_hi, piv_lo = [], []
+        n = len(candles)
+        if n < left + right + 1:
+            return piv_hi, piv_lo
+
+        # Only evaluate indices with complete windows; exclude last 'right' bars
+        for i in range(left, n - right):
+            win = candles[i - left: i + right + 1]
+            hi = max(x.high for x in win)
+            lo = min(x.low for x in win)
+            if candles[i].high == hi:
+                # Require strictness to avoid flat multi-bar plateaus unless we sit at the edge
+                if candles[i].high > max(x.high for x in win[:left]) and candles[i].high >= max(
+                        x.high for x in win[-right:]):
+                    piv_hi.append((candles[i].high, i))
+            if candles[i].low == lo:
+                if candles[i].low < min(x.low for x in win[:left]) and candles[i].low <= min(
+                        x.low for x in win[-right:]):
+                    piv_lo.append((candles[i].low, i))
+        return piv_hi, piv_lo
+
+    def _cluster_levels(self, levels, tol: float):
+        """
+        Simple 1D clustering: sort by price, merge neighbors within 'tol'.
+        levels: list[(price, index, weight)], returns list of clusters: dict{'price','idxs','weights'}
+        Representative price = weighted average by 'weight'.
+        """
+        if not levels:
+            return []
+        levels = sorted(levels, key=lambda x: x[0])
+        clusters = []
+        cur = [levels[0]]
+        for p, i, w in levels[1:]:
+            cp, ci, cw = cur[-1]
+            if abs(p - cp) <= tol:
+                cur.append((p, i, w))
+            else:
+                # close current cluster
+                ps = sum(x[0] * x[2] for x in cur)
+                ws = sum(x[2] for x in cur) or 1.0
+                clusters.append({'price': ps / ws, 'idxs': [x[1] for x in cur], 'weights': [x[2] for x in cur]})
+                cur = [(p, i, w)]
+        # last one
+        ps = sum(x[0] * x[2] for x in cur)
+        ws = sum(x[2] for x in cur) or 1.0
+        clusters.append({'price': ps / ws, 'idxs': [x[1] for x in cur], 'weights': [x[2] for x in cur]})
+        return clusters
+
+    def _score_clusters(self, clusters, last_idx: int, atr: float, decay: float = 0.985):
+        """
+        Score each cluster by:
+          - touch count (more = stronger),
+          - recency (exponential decay by distance in bars),
+          - compactness (sum of weights).
+        Returns clusters with 'score' added.
+        """
+        scored = []
+        for cl in clusters:
+            idxs = cl['idxs']
+            wsum = sum(cl['weights'])  # touches with weight
+            # recency boost: newer touches weigh more
+            rec = sum(decay ** max(0, last_idx - j) for j in idxs)
+            # normalize by typical scale to keep scores tame
+            score = 0.7 * wsum + 0.3 * rec
+            out = dict(cl)
+            out['score'] = float(score)
+            scored.append(out)
+        # Sort strongest first
+        scored.sort(key=lambda x: x['score'], reverse=True)
+        return scored
 
     # -------- ATR --------
     def _calculate_simple_atr(self, candles: List[Candle], period: int = 6) -> float:
