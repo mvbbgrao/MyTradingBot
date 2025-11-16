@@ -4,7 +4,7 @@ import json
 import math
 
 import talib as ta
-from typing import List, Callable, Optional, Tuple
+from typing import List, Callable, Optional, Tuple, Dict
 import logging
 from pathlib import Path
 from datetime import datetime, time, timedelta
@@ -15,6 +15,7 @@ from data.models import TradePosition
 from data.scan_report_repository import ScanReportRepository
 from services.candle_models import ZigZagSignalType, Candle
 from services.candlestick_bars_service import CandleStickBarService
+from services.trend_analyzer import TrendAnalyzer, TrendRegime
 from services.enhanced_order_flow_analyzer import EnhancedOrderFlowAnalyzer
 from services.intraday_screener_service import IntraDayScreenerService
 from services.market_correlation_analyzer import MarketCorrelationAnalyzer, RelativeStrengthSignal, CandlePattern
@@ -39,6 +40,8 @@ class TradeConfig:
     min_position_size: int
     risk_amount: int
     max_risk_amount: int
+    adx_ignore_candles: int
+    ema39_vwap_bands_check: bool
 
 class ScannerService:
     def __init__(
@@ -167,13 +170,22 @@ class ScannerService:
 
 
         #test_date = datetime.strptime("2025-10-31", "%Y-%m-%d").date()
-        todays_candles_15min = [candle for candle in candles_15min if candle.timestamp.date() == pst_time.date()]
+        todays_candles_15min = [candle for candle in candles_15min if candle.timestamp.date() == current_candle.timestamp.date()]
+        today_spy_candles_15min = [candle for candle in spy_candles_15min if candle.timestamp.date() == current_candle.timestamp.date()]
         low_of_day = min(candle.low for candle in todays_candles_15min) if len(candles_15min) > 0 else None
         ib_candle = todays_candles_15min[0]
+        spy_ib_candle = today_spy_candles_15min[0]
+        spy_current_candle = spy_candles_15min[-1]
         await self.publiush_entry_candle_stats(ib_candle, "z_ib_candle", report_bag)
         daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY, ticker)
         await self.publish_daily_stats(daily_stats, report_bag)
+        no_trade_due_to_spy = False
+        if len(today_spy_candles_15min) > 1:
+            no_trade_due_to_spy = spy_current_candle.close < spy_current_candle.ema39 and spy_current_candle.supertrend == -1 and spy_current_candle.close < spy_ib_candle.high
+        else:
+            no_trade_due_to_spy = spy_current_candle.close < spy_current_candle.ema39 and spy_current_candle.open < spy_current_candle.ema39 and spy_current_candle.supertrend == -1
 
+        report_bag['a_no_trade_due_to_spy'] = no_trade_due_to_spy
         vwap_level = daily_stats.vwap
 
         if len(todays_candles_15min) > 4:
@@ -182,7 +194,7 @@ class ScannerService:
         of_analysis_result = ofa.analyze_order_flow_pattern(candles_15min)
         trade_score = ofa.calculate_trade_score(candles_15min, of_analysis_result)
 
-        all_conditions_met = self.check_prereqs(current_candle, ib_candle, vwap_level, daily_stats,len(todays_candles_15min), report_bag)
+        all_conditions_met, normalized_ib_range = self.check_prereqs(current_candle, ib_candle, vwap_level, daily_stats, todays_candles_15min, report_bag)
         desired_signal_strength = self.trade_config.signal_strength
         if len(todays_candles_15min) < 3 and current_candle.is_super_strong_bull_bar == False:
             desired_signal_strength = SignalStrength.STRONG.value
@@ -196,8 +208,11 @@ class ScannerService:
             "z_of_analysis_result": of_analysis_result.to_dict() if of_analysis_result else None,
             "z_recom": trade_score.to_dict() if trade_score else None
         })
+
+        yes_on_corr = True
         if corr_signal not   in (RelativeStrengthSignal.BEST, RelativeStrengthSignal.BETTER, RelativeStrengthSignal.GOOD ):
-            return do_trade_signal, stop_loss, target_price
+            yes_on_corr = False
+        report_bag["a_yes_on_correlation"] = yes_on_corr
         entry_signal_found = False
         signal_found = False
         if trade_score.primary_direction == "long":
@@ -205,14 +220,17 @@ class ScannerService:
                 self.logger.info(
                     f"{ticker}: Long Signal - {pst_time.strftime("%Y-%m-%d %H:%M:%S")}  Trade Score: {trade_score.entry_quality.name} - Confidence: {trade_score.confidence} - Signal Strength: {trade_score.signal_strength.name}")
                 signal_found = True
-
-                entry, stop = self.check_entry_on_5min(candles_5min, round(current_candle.atr, 2), desired_signal_strength, report_bag)
+                adx_signal = True # self.check_entry_on_15min(candles_15min)
+                if len(todays_candles_15min) > self.trade_config.adx_ignore_candles:
+                    adx_signal = self.check_trend_confluence(candles_15min, candles_5min, report_bag)
+                entry, stop = self.check_entry_on_5min(candles_5min, round(current_candle.atr, 2), desired_signal_strength, normalized_ib_range, report_bag)
                 stop_confluence = self.check_stop_confluence(low_of_day, daily_stats.atr, ib_candle,
                                                                   current_candle.close, stop, report_bag)
                 zone_confluence = self.check_zone_confluence(current_candle, ib_candle, current_candle.close, report_bag)
                 position_confluence, pos_size = self.position_check_confluence(current_candle.close, stop, report_bag)
                 time_confluence = self.time_of_day_confluence(pst_time, report_bag)
-                if entry and stop_confluence and all_conditions_met and zone_confluence and position_confluence and time_confluence:
+                if (entry and stop_confluence and all_conditions_met and zone_confluence and position_confluence
+                        and time_confluence and adx_signal and yes_on_corr and no_trade_due_to_spy == False):
                     entry_signal_found = True
                     do_trade_signal = True
                     stop_loss = stop - 1 * TICK_SIZE
@@ -222,10 +240,48 @@ class ScannerService:
 
         return do_trade_signal, stop_loss, target_price
 
-    def check_prereqs(self, current_candle, ib_candle, vwap_level: float, daily_stats: DailyStats,
-                      no_of_today_candles, report_bag: dict) -> bool:
-        all_conditions_met = True
+    def check_trend_confluence(self, candles_15min: List[Candle], candles_5min: List[Candle], report_bag: dict,
+                               min_trend_score: float = 30.0, max_chop_score: float = 50.0) -> bool:
+        trend_analyzer = TrendAnalyzer()
+        raising_adx = trend_analyzer.is_adx_rising(candles_15min)
+        report_bag['raising_adx'] = raising_adx
 
+        mtf = trend_analyzer.classify_mtf_regime_for_15m_signal(candles_15min, len(candles_15min) - 1, candles_5min)
+        ltf = mtf.ltf if mtf else None
+
+        if ltf:
+            report_bag['ltf_dominant_dir'] = ltf.dominant_dir
+            report_bag['ltf_regime'] = ltf.regime.name if hasattr(ltf.regime, 'name') else str(ltf.regime)
+        else:
+            report_bag['ltf_dominant_dir'] = None
+            report_bag['ltf_regime'] = None
+
+        if raising_adx and ltf and ltf.dominant_dir > 0 and ltf.regime == TrendRegime.TREND_UP:
+            report_bag['a_trend_confluence'] = True
+            report_bag['trend_confluence_reason'] = 'raising_adx_and_ltf_trend_up'
+            return True
+        else:
+            report_bag['a_trend_confluence'] = False
+            report_bag['trend_confluence_reason'] = 'adx_or_ltf_not_trending_up'
+            return False
+        # if mtf is None:
+        #     return False  # , "No MTF regime"
+        # if mtf.combined_regime != TrendRegime.TREND_UP:
+        #     return False  # , f"Combined regime is {mtf.combined_regime.name}, not TREND_UP"
+        # if mtf.htf.dominant_dir <= 0:
+        #     return False  # , "15m DI not bullish"
+        # if mtf.trend_score < min_trend_score:
+        #     return False  # , f"Trend score {mtf.trend_score:.1f} < {min_trend_score}"
+        # if mtf.chop_score > max_chop_score:
+        #     return False  # , f"Chop score {mtf.chop_score:.1f} > {max_chop_score}"
+        # return True and raising_adx  # , "MTF regime supports long"
+
+
+
+    def check_prereqs(self, current_candle, ib_candle, vwap_level: float, daily_stats: DailyStats,
+                      today_candles: List[Candle], report_bag: dict) -> bool:
+        all_conditions_met = True
+        no_of_today_candles = len(today_candles)
         # Check if close is above vwap_level
         close_above_vwap = current_candle.close >= vwap_level
         report_bag['close_above_vwap'] = close_above_vwap
@@ -237,6 +293,37 @@ class ScannerService:
         if current_candle.close > round(current_candle.vwap_upper +  2 * (current_candle.vwap_upper - current_candle.vwap),2 ) and no_of_today_candles > 4:
             all_conditions_met = False
             report_bag['close_far_above_vwap_double_upper'] = True
+
+        # Add this inside check_prereqs after you set current_candle
+        if (
+                current_candle.vwap_lower is not None and
+                current_candle.vwap_upper is not None and
+                current_candle.ema39 is not None and
+                current_candle.vwap_lower < current_candle.ema39 < current_candle.vwap_upper
+        ) and self.trade_config.ema39_vwap_bands_check:
+            report_bag['vwap_ema39_position'] = 'between_vwap_lower_and_upper'
+            all_conditions_met = False
+
+        if current_candle.close < daily_stats.session_high and no_of_today_candles < 5:
+            report_bag['close_below_value_area_high_early'] = True
+            all_conditions_met = False
+        if current_candle.body_frac < 0.4 and current_candle.is_upper_wick_long:
+            report_bag['small_body_frac'] = True
+            all_conditions_met = False
+        if current_candle.close >= round(current_candle.vwap_upper +  (current_candle.vwap_upper - current_candle.vwap),2  ) and no_of_today_candles > 12:
+            report_bag['close_above_vwap_2nd_upper'] = True
+            all_conditions_met = False
+        cumulative_delta = 0
+        for candle in today_candles:
+            if candle.close >= candle.open:
+                cumulative_delta += candle.volume
+            elif candle.close < candle.open:
+                cumulative_delta -= candle.volume
+            # If doji (close == open), you may skip or handle as needed
+        if cumulative_delta < 0:
+            report_bag['negative_cumulative_delta'] = True
+            all_conditions_met = False
+
         if ib_candle.is_red:
             if ib_candle.has_upper_wick_long():
                 if current_candle.close < ib_candle.high:
@@ -252,7 +339,7 @@ class ScannerService:
         report_bag['ema39_ok'] = ema39_ok
         if not ema39_ok:
             all_conditions_met = False
-
+        normalized_ib = 0.0
         # Check daily stats and ATR-based conditions
         if daily_stats and daily_stats.atr:
             normalized_ib = (ib_candle.high - ib_candle.low) / daily_stats.atr
@@ -269,7 +356,7 @@ class ScannerService:
                 all_conditions_met = False
 
         report_bag['all_conditions_met'] = all_conditions_met
-        return all_conditions_met
+        return all_conditions_met, normalized_ib
 
     def check_ema39_conditions(self, candle : Candle) -> bool:
         open_ = candle.open
@@ -293,7 +380,7 @@ class ScannerService:
         # Otherwise, return False
         return False
 
-    def check_entry_on_5min(self, candles_5min: List[Candle], atr_15min,desired_signal_strength : int,  report_bag: dict) -> Tuple[bool, float]:
+    def check_entry_on_5min(self, candles_5min: List[Candle], atr_15min,desired_signal_strength : int, normalized_ib_range:float,  report_bag: dict) -> Tuple[bool, float]:
         should_enter = False
         stop_loss = 0.0
         if len(candles_5min) < 3:
@@ -325,7 +412,11 @@ class ScannerService:
                 report_bag['a_entry_on_5min'] = False
                 report_bag['entry_on_5min_reason'] = 'no_two_consecutive_bull_bars'
                 return should_enter, stop_loss
-
+        if normalized_ib_range > 0:
+            rsi_10 = self.get_latest_rsi(candles_5min)
+            if normalized_ib_range >= 0.375:
+                if rsi_10 >= 80:
+                    return should_enter, stop_loss
         ofa_5min_1 = EnhancedOrderFlowAnalyzer()
         result_minus2 = ofa_5min_1.analyze_order_flow_pattern(candles_5min[:-2])
         score_minus2 = ofa_5min_1.calculate_trade_score(candles_5min[:-2], result_minus2)
@@ -354,15 +445,16 @@ class ScannerService:
             report_bag[
                 'entry_on_5min_reason'] = 'entry_quality_and_signal_ok' if should_enter else 'entry_quality_or_signal_not_ok'
 
-        last_three = candles_5min[-3:]
-        low_15min = min(c.low for c in last_three)
-        entry = max(c.close for c in last_three)
-        if round(entry - low_15min,2)  <= round(1.06 * atr_15min,2):
-            stop_loss = low_15min - 1* TICK_SIZE
-            report_bag['stop_loss_rule'] = 'low_15min'
-            report_bag['stop_loss_value'] = stop_loss
-        else:
-            stop_loss = self.get_stop_loss_from_last_three(last_three, report_bag)
+        if should_enter :
+            last_three = candles_5min[-3:]
+            low_15min = min(c.low for c in last_three)
+            entry = max(c.close for c in last_three)
+            if round(entry - low_15min,2)  <= round(1.06 * atr_15min,2):
+                stop_loss = low_15min - 1* TICK_SIZE
+                report_bag['stop_loss_rule'] = 'low_15min'
+                report_bag['stop_loss_value'] = stop_loss
+            else:
+                stop_loss = self.get_stop_loss_from_last_three(last_three, report_bag)
 
         return should_enter, stop_loss
 
@@ -988,6 +1080,164 @@ class ScannerService:
         self.is_running = False
         self.logger.info("Stopping scanner service")
 
+
+    def get_latest_rsi(self, candles: List[Candle], period: int = 10) -> Optional[float]:
+        """
+        Get the most recent RSI value from candles
+
+        Returns None if insufficient data
+        """
+        if len(candles) < period + 1:
+            return None
+
+        typical_prices = np.array([candle.typical_price for candle in candles])
+        rsi_values = ta.RSI(typical_prices, timeperiod=period)
+
+        latest_rsi = rsi_values[-1]
+        return None if np.isnan(latest_rsi) else latest_rsi
+
+
+
+    def calculate_adx_tv(self,
+            candles: List[Candle],
+            length: int = 6,
+            avg_length: int = 5,
+            attach_to_candles: bool = False,
+    ) -> List[Dict[str, Optional[float]]]:
+        """
+        Calculate DI+, DI-, ADX, and SMA(ADX) using Wilder-style smoothing,
+        matching the given Pine Script.
+
+        Args:
+            candles: List of Candle objects in chronological order (oldest -> newest)
+            length: ADX period (len in Pine)
+            avg_length: SMA period for ADX (avg in Pine)
+            attach_to_candles: If True, write di_plus, di_minus, adx, adx_sma back to Candle
+
+        Returns:
+            List of dicts per candle with keys: 'di_plus', 'di_minus', 'adx', 'adx_sma'
+            (values may be None for early candles where not enough data)
+        """
+        n = len(candles)
+        if n < 2:
+            # Not enough data to compute anything
+            return [{"di_plus": None, "di_minus": None, "adx": None, "adx_sma": None} for _ in candles]
+
+        # Storage
+        results: List[Dict[str, Optional[float]]] = []
+
+        # Wilder smoothed values
+        smoothed_tr: float = 0.0
+        smoothed_dm_plus: float = 0.0
+        smoothed_dm_minus: float = 0.0
+
+        # For SMA(ADX)
+        adx_values: List[float] = []  # to compute SMA over avg_length
+
+        for i, candle in enumerate(candles):
+            if i == 0:
+                # First bar: can't compute TR/DM; treat as zeros
+                di_plus = di_minus = adx = adx_sma = None
+                results.append({
+                    "di_plus": di_plus,
+                    "di_minus": di_minus,
+                    "adx": adx,
+                    "adx_sma": adx_sma,
+                })
+                if attach_to_candles:
+                    candle.di_plus = di_plus
+                    candle.di_minus = di_minus
+                    candle.adx = adx
+                    candle.adx_sma = adx_sma
+                continue
+
+            prev = candles[i - 1]
+            high = candle.high
+            low = candle.low
+            close = candle.close
+
+            prev_high = prev.high
+            prev_low = prev.low
+            prev_close = prev.close
+
+            # --- True Range (TR) ---
+            tr1 = high - low
+            tr2 = abs(high - prev_close)
+            tr3 = abs(low - prev_close)
+            true_range = max(tr1, tr2, tr3)
+
+            # --- Directional Movements (DM+ / DM-) ---
+            up_move = high - prev_high
+            down_move = prev_low - low
+
+            dm_plus = up_move if (up_move > 0 and up_move > down_move) else 0.0
+            dm_minus = down_move if (down_move > 0 and down_move > up_move) else 0.0
+
+            # --- Wilder smoothing (matching Pine's recursive formula) ---
+            # Smoothed = nz(prev) - nz(prev)/length + current
+            # Here nz(prev) is just prev value or 0.0, which we already satisfy by init=0.
+            smoothed_tr = smoothed_tr - (smoothed_tr / length) + true_range
+            smoothed_dm_plus = smoothed_dm_plus - (smoothed_dm_plus / length) + dm_plus
+            smoothed_dm_minus = smoothed_dm_minus - (smoothed_dm_minus / length) + dm_minus
+
+            # --- DI+ / DI- ---
+            if smoothed_tr == 0:
+                di_plus = 0.0
+                di_minus = 0.0
+            else:
+                di_plus = (smoothed_dm_plus / smoothed_tr) * 100.0
+                di_minus = (smoothed_dm_minus / smoothed_tr) * 100.0
+
+            # --- DX ---
+            sum_di = di_plus + di_minus
+            if sum_di == 0:
+                dx = 0.0
+            else:
+                dx = (abs(di_plus - di_minus) / sum_di) * 100.0
+
+            # --- ADX = SMA(DX, length) ---
+            adx_values.append(dx)
+            if len(adx_values) < length:
+                adx = None
+            else:
+                # Simple moving average of most recent `length` DX values
+                window = adx_values[-length:]
+                adx = sum(window) / float(length)
+
+            # --- SMA(ADX, avg_length) ---
+            # Only compute when we have enough ADX values (non-None)
+            if adx is None:
+                adx_sma = None
+            else:
+                # Collect non-None ADX values so far
+                # (by construction, adx_values aligns with dx, not with 'adx',
+                #  so we build a separate list of valid adx's)
+                # Simpler: maintain another list as we go.
+                # To avoid complexity, recompute from results.
+                # (This is fine for typical candle counts; optimize later if needed.)
+                valid_adx_list = [r["adx"] for r in results if r["adx"] is not None]
+                valid_adx_list.append(adx)
+                if len(valid_adx_list) < avg_length:
+                    adx_sma = None
+                else:
+                    sma_window = valid_adx_list[-avg_length:]
+                    adx_sma = sum(sma_window) / float(avg_length)
+
+            result_row = {
+                "di_plus": di_plus,
+                "di_minus": di_minus,
+                "adx": adx,
+                "adx_sma": adx_sma,
+            }
+            results.append(result_row)
+
+            if attach_to_candles:
+                candle.di_plus = di_plus
+                candle.di_minus = di_minus
+                candle.adx = adx
+                candle.adx_sma = adx_sma
+
+        return results
     async def __aenter__(self):
         """Async context manager entry"""
         self.logger.debug("Entering ScannerService context manager")

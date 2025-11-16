@@ -55,7 +55,10 @@ class Candle:
     atr: Optional[float] = None
     supertrend: int = 0  # +1 uptrend, -1 downtrend (filled earlier)
     tsl: Optional[float] = None
-
+    di_plus: Optional[float] = None
+    di_minus: Optional[float] = None
+    adx: Optional[float] = None
+    adx_sma: Optional[float] = None
 
     # ========= Derived 1-bar geometry (cheap, per-candle) =========
     # These let you avoid re-deriving basics for every detector.

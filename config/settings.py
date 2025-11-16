@@ -45,7 +45,7 @@ EXECUTION_TOLERANCE = 0.02  # Up to 15 cents slippage
 BREAK_EVEN_FACTOR = 1.1  # Move stop to break-even after 110% of target reached
 TICK_SIZE = 0.01  # Minimum price increment
 EXIT_ALL_TIME = "12:55"  # PST Time to exit all positions
-LAST_TRADING_DAY = "2025-11-11"
+LAST_TRADING_DAY = "2025-11-13"
 
 # Position Management
 POSITION_TIMEOUT = 300    # Maximum time in position (minutes)

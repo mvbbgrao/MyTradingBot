@@ -429,7 +429,7 @@ class CandleStickBarService:
                 # Fill Supertrend values onto candles
                 candles = supertrend_indicator.calculate(candles, atr_length=6, factor=0.55, ma_length=9, ma_kind="ema",
                                                          backfill_initial=True)
-
+                candles = self.calculate_adx_tv(candles)
             else:
                 atr_indicator = ATRIndicator(period=10)
 
@@ -444,7 +444,7 @@ class CandleStickBarService:
                 candles = supertrend_indicator.calculate(candles, atr_length=18, factor=1.25, ma_length=8,
                                                          ma_kind="ema", backfill_initial=True)
 
-
+                candles = self.calculate_adx_tv(candles, 12, 10)
         except Exception as e:
             print (f"Error calculating SuperTrend for {symbol}: {e}")
 
@@ -470,6 +470,141 @@ class CandleStickBarService:
         except Exception as e:
             print(f"Error fetching quote for {symbol}: {e}")
             return None
+    def calculate_adx_tv(self,
+            candles: List[Candle],
+            length: int = 10,
+            avg_length: int = 9
+    ) -> List[Candle]:
+        """
+        Calculate DI+, DI-, ADX, and SMA(ADX) using Wilder-style smoothing,
+        matching the given Pine Script.
+
+        Args:
+            candles: List of Candle objects in chronological order (oldest -> newest)
+            length: ADX period (len in Pine)
+            avg_length: SMA period for ADX (avg in Pine)
+
+        Returns:
+            List of dicts per candle with keys: 'di_plus', 'di_minus', 'adx', 'adx_sma'
+            (values may be None for early candles where not enough data)
+        """
+        n = len(candles)
+        if n < 2:
+            # Not enough data to compute anything
+            return candles
+
+        # Storage
+        results: List[Dict[str, Optional[float]]] = []
+
+        # Wilder smoothed values
+        smoothed_tr: float = 0.0
+        smoothed_dm_plus: float = 0.0
+        smoothed_dm_minus: float = 0.0
+
+        # For SMA(ADX)
+        adx_values: List[float] = []  # to compute SMA over avg_length
+
+        for i, candle in enumerate(candles):
+            if i == 0:
+                # First bar: can't compute TR/DM; treat as zeros
+                di_plus = di_minus = adx = adx_sma = None
+                results.append({
+                    "di_plus": di_plus,
+                    "di_minus": di_minus,
+                    "adx": adx,
+                    "adx_sma": adx_sma,
+                })
+                candle.di_plus = di_plus
+                candle.di_minus = di_minus
+                candle.adx = adx
+                candle.adx_sma = adx_sma
+
+            prev = candles[i - 1]
+            high = candle.high
+            low = candle.low
+            close = candle.close
+
+            prev_high = prev.high
+            prev_low = prev.low
+            prev_close = prev.close
+
+            # --- True Range (TR) ---
+            tr1 = high - low
+            tr2 = abs(high - prev_close)
+            tr3 = abs(low - prev_close)
+            true_range = max(tr1, tr2, tr3)
+
+            # --- Directional Movements (DM+ / DM-) ---
+            up_move = high - prev_high
+            down_move = prev_low - low
+
+            dm_plus = up_move if (up_move > 0 and up_move > down_move) else 0.0
+            dm_minus = down_move if (down_move > 0 and down_move > up_move) else 0.0
+
+            # --- Wilder smoothing (matching Pine's recursive formula) ---
+            # Smoothed = nz(prev) - nz(prev)/length + current
+            # Here nz(prev) is just prev value or 0.0, which we already satisfy by init=0.
+            smoothed_tr = smoothed_tr - (smoothed_tr / length) + true_range
+            smoothed_dm_plus = smoothed_dm_plus - (smoothed_dm_plus / length) + dm_plus
+            smoothed_dm_minus = smoothed_dm_minus - (smoothed_dm_minus / length) + dm_minus
+
+            # --- DI+ / DI- ---
+            if smoothed_tr == 0:
+                di_plus = 0.0
+                di_minus = 0.0
+            else:
+                di_plus = (smoothed_dm_plus / smoothed_tr) * 100.0
+                di_minus = (smoothed_dm_minus / smoothed_tr) * 100.0
+
+            # --- DX ---
+            sum_di = di_plus + di_minus
+            if sum_di == 0:
+                dx = 0.0
+            else:
+                dx = (abs(di_plus - di_minus) / sum_di) * 100.0
+
+            # --- ADX = SMA(DX, length) ---
+            adx_values.append(dx)
+            if len(adx_values) < length:
+                adx = None
+            else:
+                # Simple moving average of most recent `length` DX values
+                window = adx_values[-length:]
+                adx = sum(window) / float(length)
+
+            # --- SMA(ADX, avg_length) ---
+            # Only compute when we have enough ADX values (non-None)
+            if adx is None:
+                adx_sma = None
+            else:
+                # Collect non-None ADX values so far
+                # (by construction, adx_values aligns with dx, not with 'adx',
+                #  so we build a separate list of valid adx's)
+                # Simpler: maintain another list as we go.
+                # To avoid complexity, recompute from results.
+                # (This is fine for typical candle counts; optimize later if needed.)
+                valid_adx_list = [r["adx"] for r in results if r["adx"] is not None]
+                valid_adx_list.append(adx)
+                if len(valid_adx_list) < avg_length:
+                    adx_sma = None
+                else:
+                    sma_window = valid_adx_list[-avg_length:]
+                    adx_sma = sum(sma_window) / float(avg_length)
+
+            result_row = {
+                "di_plus": di_plus,
+                "di_minus": di_minus,
+                "adx": adx,
+                "adx_sma": adx_sma,
+            }
+            results.append(result_row)
+
+            candle.di_plus = di_plus
+            candle.di_minus = di_minus
+            candle.adx = adx
+            candle.adx_sma = adx_sma
+
+        return candles
 class ATRIndicator:
     """Average True Range indicator"""
 

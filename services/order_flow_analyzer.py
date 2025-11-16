@@ -443,6 +443,7 @@ class OrderFlowAnalyzer:
             c = candles[i]
             self._enrich_geometry(c)
             self._enrich_delta_calculations(c)
+            self._enrich_volume_context(candles, i)
             self._enrich_volatility_context(c, candles=candles)
             setattr(c, "session_index", j)
 
@@ -452,23 +453,25 @@ class OrderFlowAnalyzer:
             c = candles[i]
             w_start = max(0, j - lb)
             window_idxs = idxs[w_start:j]
-            vols = [(candles[k].volume or 0.0) for k in window_idxs] or [0.0]
-            mu = statistics.mean(vols)
-            sd = statistics.pstdev(vols) if len(vols) > 1 else 0.0
-            vol_z = ((c.volume or 0.0) - mu) / (sd or 1e-9)
+            if len(window_idxs) >= 3:  # Minimum bars for meaningful statistics
+                vols = [(candles[k].volume or 0.0) for k in window_idxs]
+                mu = statistics.mean(vols)
+                sd = statistics.pstdev(vols) if len(vols) > 1 else 0.0
+                vol_z = ((c.volume or 0.0) - mu) / (sd or 1e-9)
+
+                setattr(c, "vol_mean_session", mu)
+                setattr(c, "vol_std_session", sd)
+                setattr(c, "vol_z_session", vol_z)
+            else:
+                # Not enough data - don't set vol_z_session
+                setattr(c, "vol_mean_session", c.vol_mean)
+                setattr(c, "vol_std_session", c.vol_std)
+                setattr(c, "vol_z_session", c.vol_z)  # Explicitly None, not 0
 
             cum += (getattr(c, 'composite_delta', getattr(c, 'delta_proxy', 0.0)) or 0.0)
 
             setattr(c, "cum_delta_session", cum)
             setattr(c, "cum_delta", cum)  # generic fallback
-
-            setattr(c, "vol_mean_session", mu)
-            setattr(c, "vol_std_session", sd)
-            setattr(c, "vol_z_session", vol_z)
-            # Provide generic fallbacks (useful if callers expect these)
-            setattr(c, "vol_mean", mu)
-            setattr(c, "vol_std", sd)
-            setattr(c, "vol_z", vol_z)
 
     # -------- public enrichment APIs --------
     def enrich_all_sessions(self, candles: List[Candle], include_eth: bool = False, vol_lookback_in_session: Optional[int] = None) -> List[Candle]:
