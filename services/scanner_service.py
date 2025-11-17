@@ -42,6 +42,7 @@ class TradeConfig:
     max_risk_amount: int
     adx_ignore_candles: int
     ema39_vwap_bands_check: bool
+    use_spy_correlation: bool
 
 class ScannerService:
     def __init__(
@@ -210,7 +211,7 @@ class ScannerService:
         })
 
         yes_on_corr = True
-        if corr_signal not   in (RelativeStrengthSignal.BEST, RelativeStrengthSignal.BETTER, RelativeStrengthSignal.GOOD ):
+        if corr_signal not   in (RelativeStrengthSignal.BEST, RelativeStrengthSignal.BETTER, RelativeStrengthSignal.GOOD, RelativeStrengthSignal.NEUTRAL ) and self.trade_config.use_spy_correlation:
             yes_on_corr = False
         report_bag["a_yes_on_correlation"] = yes_on_corr
         entry_signal_found = False

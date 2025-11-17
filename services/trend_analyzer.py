@@ -471,11 +471,11 @@ class TrendAnalyzer:
                 return False
 
             # Check if the gap is widening (stronger trend)
-            if c1.adx_sma is not None:
-                current_gap = c0.adx - c0.adx_sma
-                prev_gap = c1.adx - c1.adx_sma
-                if current_gap <= prev_gap:  # Gap should be widening
-                    return False
+            # if c1.adx_sma is not None:
+            #     current_gap = c0.adx - c0.adx_sma
+            #     prev_gap = c1.adx - c1.adx_sma
+            #     if current_gap <= prev_gap:  # Gap should be widening
+            #         return False
 
         # --- 7. Contextual ADX level check ---
         # Different thresholds for different ADX ranges

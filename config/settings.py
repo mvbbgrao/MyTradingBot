@@ -31,7 +31,7 @@ API_SECRET = "XwR65cNqNSdYWTfgvctAAvJJg9h1aG24PdPO3FrA"
 BASE_URL = "https://data.alpaca.markets/v2"
 USE_GPTED_VP_ANALYSIS = False
 # Database Configuration
-DATABASE_PATH = "e:/database/market_data.db"
+DATABASE_PATH = "dbname=market user=postgres password=admin host=localhost"
 CANDLES_15MIN_TABLE = "candles_15min"
 CANDLES_5MIN_TABLE = "candles_5min"
 DB_CONNECTION_STR = "postgresql://postgres:admin@localhost:5432/market"
