@@ -15,6 +15,7 @@ from data.models import TradePosition
 from data.scan_report_repository import ScanReportRepository
 from services.candle_models import ZigZagSignalType, Candle
 from services.candlestick_bars_service import CandleStickBarService
+from services.gap_ib_analyzer import GapIBAnalyzer
 from services.trend_analyzer import TrendAnalyzer, TrendRegime
 from services.enhanced_order_flow_analyzer import EnhancedOrderFlowAnalyzer
 from services.intraday_screener_service import IntraDayScreenerService
@@ -162,7 +163,7 @@ class ScannerService:
         await self.publiush_entry_candle_stats(current_candle, "z_entry_candle",report_bag)
 
         market_analyzer = MarketCorrelationAnalyzer(skip_high_corr=True, high_corr_threshold=0.90, gate_on_abs_corr=True)
-        entry_signal_on_correleation, high_confidence_entry, corr_signal, vwap_relative_strength = market_analyzer.check_entry_conditions(
+        entry_signal_on_correleation, high_confidence_entry, corr_signal, vwap_relative_strength, snapshot = market_analyzer.check_entry_conditions(
             ticker=ticker,
             candles_15min=candles_15min,  # List of Candle objects
             spy_candles_15min=spy_candles_15min,  # List of Candle objects
@@ -179,6 +180,7 @@ class ScannerService:
         spy_current_candle = spy_candles_15min[-1]
         await self.publiush_entry_candle_stats(ib_candle, "z_ib_candle", report_bag)
         daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY, ticker)
+        spy_daily_stats = self.daily_stats_service.get_day_stats(LAST_TRADING_DAY,"SPY")
         await self.publish_daily_stats(daily_stats, report_bag)
         no_trade_due_to_spy = False
         if len(today_spy_candles_15min) > 1:
@@ -218,53 +220,110 @@ class ScannerService:
         signal_found = False
         if trade_score.primary_direction == "long":
             if trade_score.entry_quality.value >= self.trade_config.entry_quality and trade_score.confidence >= self.trade_config.confidence and trade_score.signal_strength.value >= desired_signal_strength:
+
+                await self.run_gap_analysis(candles_15min, daily_stats, spy_candles_15min, spy_daily_stats, ticker, report_bag)
+
                 self.logger.info(
                     f"{ticker}: Long Signal - {pst_time.strftime("%Y-%m-%d %H:%M:%S")}  Trade Score: {trade_score.entry_quality.name} - Confidence: {trade_score.confidence} - Signal Strength: {trade_score.signal_strength.name}")
                 signal_found = True
                 adx_signal = True # self.check_entry_on_15min(candles_15min)
                 if len(todays_candles_15min) > self.trade_config.adx_ignore_candles:
-                    adx_signal = self.check_trend_confluence(candles_15min, candles_5min, report_bag)
+                    adx_signal = self.check_trend_confluence(candles_15min, candles_5min, False, report_bag)
+                else:
+                    adx_signal = self.check_trend_confluence(candles_15min, candles_5min, True, report_bag)
+
                 entry, stop = self.check_entry_on_5min(candles_5min, round(current_candle.atr, 2), desired_signal_strength, normalized_ib_range, report_bag)
-                stop_confluence = self.check_stop_confluence(low_of_day, daily_stats.atr, ib_candle,
-                                                                  current_candle.close, stop, report_bag)
+
+                stop_confluence = self.check_stop_confluence(low_of_day, daily_stats.atr, ib_candle, current_candle.close, stop, report_bag)
+
                 zone_confluence = self.check_zone_confluence(current_candle, ib_candle, current_candle.close, report_bag)
+
                 position_confluence, pos_size = self.position_check_confluence(current_candle.close, stop, report_bag)
+
                 time_confluence = self.time_of_day_confluence(pst_time, report_bag)
+
                 if (entry and stop_confluence and all_conditions_met and zone_confluence and position_confluence
                         and time_confluence and adx_signal and yes_on_corr and no_trade_due_to_spy == False):
                     entry_signal_found = True
                     do_trade_signal = True
                     stop_loss = stop - 1 * TICK_SIZE
                     target_price = current_candle.close + (current_candle.close - stop_loss) * self.trade_config.risk_reward_ratio
+
         report_bag['a_entry_signal_found'] = entry_signal_found
         report_bag['a_signal_found'] = signal_found
 
         return do_trade_signal, stop_loss, target_price
 
-    def check_trend_confluence(self, candles_15min: List[Candle], candles_5min: List[Candle], report_bag: dict,
+
+    async def run_gap_analysis(self, candles_15min, daily_stats: DailyStats | None, spy_candles_15min,
+                               spy_daily_stats: DailyStats | None, ticker: str, report_bag: dict = None):
+        try:
+            analyzer = GapIBAnalyzer(default_ib_minutes=30, atr_period=14, bar_minutes=15)
+
+            analysis = analyzer.analyze(
+                ticker=ticker,
+                asset_candles=candles_15min,
+                spy_candles=spy_candles_15min,
+                previous_asset_close=daily_stats.close,
+                previous_spy_close=spy_daily_stats.close,
+                has_catalyst=False,
+            )
+
+            signals = analyzer.get_entry_signals(analysis)
+
+            self.logger.debug(f"Ticker: {ticker}")
+            self.logger.debug(f"Gap: {analysis.gap_analysis.gap_type.value} ({analysis.gap_analysis.gap_percent:.2f}%)")
+            self.logger.debug(f"IB Breakout: {analysis.ib_analysis.breakout_type.value}")
+            self.logger.debug(f"Pattern: {analysis.pattern.pattern_name}")
+            self.logger.debug(f"Composite Score: {analysis.composite_score:.2f}")
+            self.logger.debug(f"Recommendation: {analysis.trade_recommendation}")
+            if report_bag is not None:
+                report_bag.update({
+                    "gap_analysis": {
+                        "gap_type": analysis.gap_analysis.gap_type.value,
+                        "gap_percent": analysis.gap_analysis.gap_percent,
+                    },
+                    "ib_analysis": {
+                        "breakout_type": analysis.ib_analysis.breakout_type.value,
+                        "ib_duration_minutes": analysis.ib_analysis.ib_duration_minutes,
+                    },
+                    "pattern": analysis.pattern.pattern_name,
+                    "composite_score": analysis.composite_score,
+                    "trade_recommendation": analysis.trade_recommendation,
+                    "gap_signals": signals,
+                })
+            if signals["action"] == "ENTRY":
+                self.logger.debug(f"ENTRY SIGNAL: {signals}")
+        except Exception as e:
+            self.logger.error(f"Error in run_gap_analysis for {ticker}: {e}", exc_info=True)
+
+    def check_trend_confluence(self, candles_15min: List[Candle], candles_5min: List[Candle], minimal:bool, report_bag: dict,
                                min_trend_score: float = 30.0, max_chop_score: float = 50.0) -> bool:
         trend_analyzer = TrendAnalyzer()
-        raising_adx = trend_analyzer.is_adx_rising(candles_15min)
-        report_bag['raising_adx'] = raising_adx
-
-        mtf = trend_analyzer.classify_mtf_regime_for_15m_signal(candles_15min, len(candles_15min) - 1, candles_5min)
-        ltf = mtf.ltf if mtf else None
-
-        if ltf:
-            report_bag['ltf_dominant_dir'] = ltf.dominant_dir
-            report_bag['ltf_regime'] = ltf.regime.name if hasattr(ltf.regime, 'name') else str(ltf.regime)
+        if minimal:
+            return trend_analyzer.is_adx_ok(candles_15min)
         else:
-            report_bag['ltf_dominant_dir'] = None
-            report_bag['ltf_regime'] = None
+            raising_adx = trend_analyzer.is_adx_rising(candles_15min)
+            report_bag['raising_adx'] = raising_adx
 
-        if raising_adx and ltf and ltf.dominant_dir > 0 and ltf.regime == TrendRegime.TREND_UP:
-            report_bag['a_trend_confluence'] = True
-            report_bag['trend_confluence_reason'] = 'raising_adx_and_ltf_trend_up'
-            return True
-        else:
-            report_bag['a_trend_confluence'] = False
-            report_bag['trend_confluence_reason'] = 'adx_or_ltf_not_trending_up'
-            return False
+            mtf = trend_analyzer.classify_mtf_regime_for_15m_signal(candles_15min, len(candles_15min) - 1, candles_5min)
+            ltf = mtf.ltf if mtf else None
+
+            if ltf:
+                report_bag['ltf_dominant_dir'] = ltf.dominant_dir
+                report_bag['ltf_regime'] = ltf.regime.name if hasattr(ltf.regime, 'name') else str(ltf.regime)
+            else:
+                report_bag['ltf_dominant_dir'] = None
+                report_bag['ltf_regime'] = None
+
+            if raising_adx and ltf and ltf.dominant_dir > 0 and ltf.regime == TrendRegime.TREND_UP:
+                report_bag['a_trend_confluence'] = True
+                report_bag['trend_confluence_reason'] = 'raising_adx_and_ltf_trend_up'
+                return True
+            else:
+                report_bag['a_trend_confluence'] = False
+                report_bag['trend_confluence_reason'] = 'adx_or_ltf_not_trending_up'
+                return False
         # if mtf is None:
         #     return False  # , "No MTF regime"
         # if mtf.combined_regime != TrendRegime.TREND_UP:

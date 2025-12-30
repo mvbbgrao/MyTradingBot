@@ -353,10 +353,10 @@ class TrendAnalyzer:
         )
 
     def is_adx_rising(self, candles, n=0,
-                      slope_min=0.5,
-                      accel_min=0.7,
+                      slope_min=0.4,
+                      accel_min=0.6,
                       threshold=15,
-                      lookback=5,
+                      lookback=4,
                       consistency_ratio=0.6):
         """
         Determine if ADX is rising using a robust multi-condition filter.
@@ -382,27 +382,27 @@ class TrendAnalyzer:
         # Get current and historical candles
         current_idx = -1 - n
         c0 = candles[current_idx]
-
+        c1 = candles[current_idx - 1]
+        c2 = candles[current_idx - 2]
         # Validate ADX exists
         if c0.adx is None:
             return False
-
-        # --- 1. Minimum threshold check (avoid chop zone) ---
-        if c0.adx <= threshold:
-            return False
-
-        # --- 2. Immediate momentum check (1-bar and 2-bar slopes) ---
-        c1 = candles[current_idx - 1]
-        c2 = candles[current_idx - 2]
-
         if c1.adx is None or c2.adx is None:
             return False
 
+        long_cross = (c0.adx > c0.adx_sma and c1.adx <= c1.adx_sma) and c0.di_plus > c0.di_minus
+
+        # --- 1. Minimum threshold check (avoid chop zone) ---
+        if c0.adx <= threshold:
+            if not long_cross:
+                return False
+
+        # --- 2. Immediate momentum check (1-bar and 2-bar slopes) ---
         slope_1bar = c0.adx - c1.adx
         slope_2bar = (c0.adx - c2.adx) / 2.0
 
         # Both short-term slopes should be positive
-        if slope_1bar <= slope_min or slope_2bar <= slope_min / 2:
+        if slope_1bar <= slope_min or slope_2bar <= slope_min / 2 and not long_cross:
             return False
 
         # --- 3. Acceleration check (is the rise accelerating?) ---
@@ -414,7 +414,7 @@ class TrendAnalyzer:
         total_change = c0.adx - c_start.adx
         avg_acceleration = total_change / lookback
 
-        if avg_acceleration <= accel_min:
+        if avg_acceleration <= accel_min and not long_cross:
             return False
 
         # Check if acceleration is increasing (second derivative)
@@ -493,4 +493,29 @@ class TrendAnalyzer:
 
         return True
 
+    def is_adx_ok(self, candles, threshold = 12):
+        """
+        Determine if ADX is rising using a robust multi-condition filter.
 
+        Args:
+            candles: List[Candle] with .adx and .adx_sma fields populated.
+
+
+        Returns:
+            bool: True if ADX rising with trend-strength logic
+        """
+
+        # Get current and historical candles
+
+        c0 = candles[-1]
+        # Validate ADX exists
+        if c0.adx is None:
+            return False
+
+        if c0.adx <= threshold or c0.adx <= c0.adx_sma:
+            return False
+
+        if c0.di_minus > c0.di_plus:
+            return False
+
+        return True

@@ -418,7 +418,7 @@ class CandleStickBarService:
                     candle.atr = atr_value
 
                 candles = supertrend_indicator.calculate(
-                    candles, atr_length=6, factor=0.55, ma_length=9,
+                    candles, atr_length=20, factor=1, ma_length=10,
                     ma_kind="ema", backfill_initial=True
                 )
                 candles = self.calculate_adx_tv(candles)

@@ -113,7 +113,7 @@ class DailyStatsService:
             self.load_stats_for_date(date)
         return self._cache[date].get(symbol)
 
-        # ---------------- new methods (Postgres) ----------------
+    # ---------------- new methods (Postgres) ----------------
 
     def _load_last_n_days_for_symbol(
             self,

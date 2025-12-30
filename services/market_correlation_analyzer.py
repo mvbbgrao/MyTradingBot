@@ -51,6 +51,7 @@ class PatternType(Enum):
     NONE = "None"
 
 
+# Enhanced Enums
 class RelativeStrengthSignal(Enum):
     """Comprehensive relative strength signals"""
     BEST = 3
@@ -69,6 +70,14 @@ class TrendAlignment(Enum):
     MIXED = 0
     BOTH_BEARISH = -1
     BEARISH_DIVERGENCE = -2
+
+
+class VolatilityRegime(Enum):
+    """Market volatility states"""
+    LOW = "low"
+    NORMAL = "normal"
+    HIGH = "high"
+    EXTREME = "extreme"
 
 
 @dataclass
@@ -131,8 +140,25 @@ class VolumeAnalysis:
 
 
 @dataclass
+class VolatilityAnalysis:
+    """Volatility comparison component"""
+    asset_atr: float
+    asset_atr_pct: float  # ATR as % of price
+    asset_bb_width: float
+    asset_volatility_regime: VolatilityRegime
+    spy_atr: float
+    spy_atr_pct: float
+    spy_bb_width: float
+    spy_volatility_regime: VolatilityRegime
+    relative_volatility: float
+    volatility_divergence: str  # "contracting", "expanding", "stable"
+    volatility_trend: str  # "increasing", "decreasing", "stable"
+    score: float
+
+
+@dataclass
 class ComprehensiveRSSnapshot:
-    """Simplified V5 snapshot without candlestick and zone analysis"""
+    """Simplified snapshot without Opening Range and Gap Analysis"""
     timestamp: datetime
     ticker: str
     asset_ohlc: Dict
@@ -142,6 +168,7 @@ class ComprehensiveRSSnapshot:
     momentum_analysis: MomentumAnalysis
     volume_analysis: VolumeAnalysis
     correlation_analysis: CorrelationAnalysis
+    volatility_analysis: VolatilityAnalysis
     composite_score: float
     signal: RelativeStrengthSignal
     confidence: float
@@ -154,11 +181,14 @@ def _is_finite(x) -> bool:
 
 class MarketCorrelationAnalyzer:
     """
-    Version 5: Simplified without Candlestick and Zone Analysis
+    Simplified Version: Core correlation analysis with volatility
     """
 
     def __init__(self, momentum_periods: List[int] = None,
                  volume_lookback: int = 20,
+                 atr_period: int = 12,
+                 bb_period: int = 20,
+                 bb_std: float = 2.0,
                  component_weights: Dict = None,
                  skip_high_corr: bool = False,
                  high_corr_threshold: float = 0.90,
@@ -166,14 +196,18 @@ class MarketCorrelationAnalyzer:
 
         self.momentum_periods = momentum_periods or [5, 20]
         self.volume_lookback = volume_lookback
+        self.atr_period = atr_period
+        self.bb_period = bb_period
+        self.bb_std = bb_std
 
-        # Updated default weights without candlestick and zones
+        # Simplified default weights without OR and Gap
         defaults = {
-            'vwap': 0.30,
-            'supertrend': 0.25,
+            'vwap': 0.25,
+            'supertrend': 0.20,
             'momentum': 0.20,
             'volume': 0.15,
             'correlation': 0.10,
+            'volatility': 0.10,
         }
         self.weights = component_weights or defaults
         self._normalize_weights()
@@ -191,15 +225,50 @@ class MarketCorrelationAnalyzer:
             self.weights[k] = self.weights[k] / s
 
     @staticmethod
+    def _calculate_atr(candles: List, period: int = 12) -> float:
+        """Calculate Average True Range"""
+        if len(candles) < 2:
+            return 0.0
+
+        true_ranges = []
+        for i in range(1, len(candles)):
+            high_low = candles[i].high - candles[i].low
+            high_close = abs(candles[i].high - candles[i - 1].close)
+            low_close = abs(candles[i].low - candles[i - 1].close)
+            true_ranges.append(max(high_low, high_close, low_close))
+
+        if not true_ranges:
+            return 0.0
+
+        # Use simple moving average for ATR
+        return np.mean(true_ranges[-period:]) if len(true_ranges) >= period else np.mean(true_ranges)
+
+    @staticmethod
+    def _calculate_bollinger_bands(candles: List, period: int = 20, std_dev: float = 2.0) -> Tuple[float, float, float]:
+        """Calculate Bollinger Bands - returns (upper, middle, lower)"""
+        if len(candles) < period:
+            closes = [c.close for c in candles]
+        else:
+            closes = [c.close for c in candles[-period:]]
+
+        if not closes:
+            return 0.0, 0.0, 0.0
+
+        middle = np.mean(closes)
+        std = np.std(closes)
+        upper = middle + (std_dev * std)
+        lower = middle - (std_dev * std)
+
+        return upper, middle, lower
+
+    @staticmethod
     def _returns_from_candles(candles, n):
         closes = [c.close for c in candles[-n:]]
-        # guard degenerate
         if len(closes) < 3:
             return np.array([])
         closes = np.array(closes, dtype=float)
         prev = closes[:-1]
         curr = closes[1:]
-        # percent returns (guard zero)
         safe = prev != 0
         ret = np.zeros_like(curr, dtype=float)
         ret[safe] = (curr[safe] - prev[safe]) / prev[safe]
@@ -219,6 +288,111 @@ class MarketCorrelationAnalyzer:
         corr = float(np.corrcoef(ra, rs)[0, 1])
         return float(np.clip(corr, -1.0, 1.0))
 
+    def analyze_volatility_component(self, asset_candles: List, spy_candles: List) -> VolatilityAnalysis:
+        """Analyze relative volatility between asset and SPY"""
+        # Calculate ATR
+        asset_atr = self._calculate_atr(asset_candles, self.atr_period)
+        spy_atr = self._calculate_atr(spy_candles, self.atr_period)
+
+        # ATR as percentage of price
+        asset_price = asset_candles[-1].close if asset_candles else 0
+        spy_price = spy_candles[-1].close if spy_candles else 0
+
+        asset_atr_pct = (asset_atr / asset_price * 100) if asset_price > 0 else 0
+        spy_atr_pct = (spy_atr / spy_price * 100) if spy_price > 0 else 0
+
+        # Calculate Bollinger Band width
+        asset_upper, asset_middle, asset_lower = self._calculate_bollinger_bands(asset_candles, self.bb_period,
+                                                                                 self.bb_std)
+        spy_upper, spy_middle, spy_lower = self._calculate_bollinger_bands(spy_candles, self.bb_period, self.bb_std)
+
+        asset_bb_width = ((asset_upper - asset_lower) / asset_middle * 100) if asset_middle > 0 else 0
+        spy_bb_width = ((spy_upper - spy_lower) / spy_middle * 100) if spy_middle > 0 else 0
+
+        # Determine volatility regime based on ATR percentile
+        def get_volatility_regime(atr_pct: float) -> VolatilityRegime:
+            if atr_pct < 1.0:
+                return VolatilityRegime.LOW
+            elif atr_pct < 2.5:
+                return VolatilityRegime.NORMAL
+            elif atr_pct < 4.0:
+                return VolatilityRegime.HIGH
+            else:
+                return VolatilityRegime.EXTREME
+
+        asset_regime = get_volatility_regime(asset_atr_pct)
+        spy_regime = get_volatility_regime(spy_atr_pct)
+
+        # Relative volatility
+        relative_vol = (asset_atr_pct / spy_atr_pct) if spy_atr_pct > 0 else 1.0
+
+        # Volatility trend (comparing recent to historical)
+        if len(asset_candles) >= self.atr_period * 2:
+            old_atr = self._calculate_atr(asset_candles[-self.atr_period * 2:-self.atr_period], self.atr_period)
+            if old_atr > 0:
+                vol_change = (asset_atr - old_atr) / old_atr
+                if vol_change > 0.2:
+                    volatility_trend = "increasing"
+                elif vol_change < -0.2:
+                    volatility_trend = "decreasing"
+                else:
+                    volatility_trend = "stable"
+            else:
+                volatility_trend = "stable"
+        else:
+            volatility_trend = "stable"
+
+        # Volatility divergence
+        if asset_bb_width > spy_bb_width * 1.3:
+            volatility_divergence = "expanding"
+        elif asset_bb_width < spy_bb_width * 0.7:
+            volatility_divergence = "contracting"
+        else:
+            volatility_divergence = "stable"
+
+        # Scoring logic
+        score = 0.0
+
+        # Lower relative volatility is generally better for stability
+        if relative_vol < 0.7:
+            score += 0.3
+        elif relative_vol > 1.5:
+            score -= 0.2
+
+        # Volatility contraction with upward momentum is bullish
+        if volatility_divergence == "contracting" and len(asset_candles) >= 5:
+            if asset_candles[-1].close > asset_candles[-5].close:
+                score += 0.4  # Bullish volatility contraction
+
+        # Low volatility regime is good for trend following
+        if asset_regime == VolatilityRegime.LOW and spy_regime != VolatilityRegime.LOW:
+            score += 0.2
+        elif asset_regime == VolatilityRegime.EXTREME:
+            score -= 0.3
+
+        # Decreasing volatility is generally positive
+        if volatility_trend == "decreasing":
+            score += 0.1
+        elif volatility_trend == "increasing" and asset_regime in [VolatilityRegime.HIGH, VolatilityRegime.EXTREME]:
+            score -= 0.2
+
+        score = float(np.clip(score, -1.0, 1.0))
+
+        return VolatilityAnalysis(
+            asset_atr=asset_atr,
+            asset_atr_pct=asset_atr_pct,
+            asset_bb_width=asset_bb_width,
+            asset_volatility_regime=asset_regime,
+            spy_atr=spy_atr,
+            spy_atr_pct=spy_atr_pct,
+            spy_bb_width=spy_bb_width,
+            spy_volatility_regime=spy_regime,
+            relative_volatility=relative_vol,
+            volatility_divergence=volatility_divergence,
+            volatility_trend=volatility_trend,
+            score=score
+        )
+
     def analyze_correlation_component(self, asset_candles, spy_candles, lookback=50) -> CorrelationAnalysis:
         corr = self._compute_correlation(asset_candles, spy_candles, lookback)
         if corr > 0.8:
@@ -230,7 +404,6 @@ class MarketCorrelationAnalyzer:
         else:
             regime = "inversely_correlated"
 
-        # Quality score in [-1, 1]: independence → +1, (±)high correlation → -1
         score = 2.0 * (1.0 - abs(corr)) - 1.0
         return CorrelationAnalysis(correlation=corr, regime=regime, score=float(np.clip(score, -1.0, 1.0)))
 
@@ -248,7 +421,7 @@ class MarketCorrelationAnalyzer:
         asset_distance = ((asset_candle.close - asset_vwap) / asset_vwap) * 100.0
         spy_distance = ((spy_candle.close - spy_vwap) / spy_vwap) * 100.0
 
-        band = 0.2  # % band for "At"
+        band = 0.2
 
         def pos(x):
             if x > band: return "Above"
@@ -340,7 +513,6 @@ class MarketCorrelationAnalyzer:
         rel_mom_long = asset_ret_20 - spy_ret_20
 
         relative_acceleration = 0.0
-        # Need at least 11 most recent bars to reference -10 safely
         if len(asset_candles) >= 11 and len(spy_candles) >= 11:
             asset_recent_mom = (asset_candles[-1].close / asset_candles[-5].close - 1) * 100.0
             asset_earlier_mom = (asset_candles[-5].close / asset_candles[-10].close - 1) * 100.0
@@ -375,7 +547,6 @@ class MarketCorrelationAnalyzer:
         obv_trend = "Flat"
         if len(asset_candles_history) >= 11:
             obv = 0
-            # last 10 transitions
             for i in range(1, 11):
                 cur = asset_candles_history[-i]
                 prev = asset_candles_history[-i - 1]
@@ -417,22 +588,26 @@ class MarketCorrelationAnalyzer:
 
     def calculate_composite_score(self, vwap: VWAPAnalysis, st: SuperTrendAnalysis,
                                   mom: MomentumAnalysis, vol: VolumeAnalysis,
-                                  corr: CorrelationAnalysis) -> Tuple[float, float, RelativeStrengthSignal]:
-        """Calculate composite score with 5 components (removed candlestick and zones)"""
+                                  corr: CorrelationAnalysis, volatility: VolatilityAnalysis) -> Tuple[
+        float, float, RelativeStrengthSignal]:
+        """Calculate composite score with 6 components"""
 
+        # Calculate weighted composite
         composite = (
                 vwap.score * self.weights.get('vwap', 0) +
                 st.score * self.weights.get('supertrend', 0) +
                 mom.score * self.weights.get('momentum', 0) +
                 vol.score * self.weights.get('volume', 0) +
-                corr.score * self.weights.get('correlation', 0)
+                corr.score * self.weights.get('correlation', 0) +
+                volatility.score * self.weights.get('volatility', 0)
         )
 
-        scores = [vwap.score, st.score, mom.score, vol.score, corr.score]
+        scores = [vwap.score, st.score, mom.score, vol.score, corr.score, volatility.score]
+
         agreement = sum(1 for s in scores if (s > 0 and composite > 0) or (s < 0 and composite < 0))
         confidence = agreement / len(scores)
 
-        # Signal determination based on composite score and confidence
+        # Signal determination
         if composite > 0.6 and confidence > 0.65:
             signal = RelativeStrengthSignal.BEST
         elif composite > 0.3:
@@ -451,19 +626,7 @@ class MarketCorrelationAnalyzer:
         return composite, confidence, signal
 
     def _interpret_vwap_strength(self, relative_strength: float) -> str:
-        """
-        Provide interpretation of relative strength value.
-
-        Parameters:
-        -----------
-        relative_strength : float
-            The relative strength value
-
-        Returns:
-        --------
-        str
-            Interpretation of the strength
-        """
+        """Provide interpretation of relative strength value."""
         if relative_strength > 0.5:
             return "significantly outperforming"
         elif relative_strength > 0.2:
@@ -481,7 +644,7 @@ class MarketCorrelationAnalyzer:
                                spy_candles_15min: List, report_bag: dict = None):
         if not candles_15min or not spy_candles_15min:
             logger.warning(f"Insufficient data for {ticker}")
-            return False, False, RelativeStrengthSignal.NEUTRAL, 0.0
+            return False, False, RelativeStrengthSignal.NEUTRAL, 0.0, None
 
         if report_bag is None:
             report_bag = {}
@@ -495,6 +658,7 @@ class MarketCorrelationAnalyzer:
         momentum_analysis = self.analyze_momentum_component(candles_15min, spy_candles_15min)
         volume_analysis = self.analyze_volume_component(current_asset, current_spy, candles_15min, spy_candles_15min)
         correlation_analysis = self.analyze_correlation_component(candles_15min, spy_candles_15min, lookback=50)
+        volatility_analysis = self.analyze_volatility_component(candles_15min, spy_candles_15min)
 
         # High-correlation gating
         corr_val = correlation_analysis.correlation
@@ -510,7 +674,7 @@ class MarketCorrelationAnalyzer:
                     'reason': 'High correlation with SPY — skipping entry'
                 }
             logger.debug(f"{ticker}: GATED by correlation (corr={corr_val:.2f} ≥ {self.high_corr_threshold})")
-            return False, False, RelativeStrengthSignal.NEUTRAL, float(vwap_analysis.relative_distance)
+            return False, False, RelativeStrengthSignal.NEUTRAL, float(vwap_analysis.relative_distance), None
 
         vwap_relative_strength = float(vwap_analysis.relative_distance)
         report_bag['a_vwap_rs'] = vwap_relative_strength
@@ -518,7 +682,7 @@ class MarketCorrelationAnalyzer:
 
         composite, confidence, signal = self.calculate_composite_score(
             vwap_analysis, supertrend_analysis, momentum_analysis,
-            volume_analysis, correlation_analysis
+            volume_analysis, correlation_analysis, volatility_analysis
         )
 
         snapshot = ComprehensiveRSSnapshot(
@@ -533,27 +697,37 @@ class MarketCorrelationAnalyzer:
             momentum_analysis=momentum_analysis,
             volume_analysis=volume_analysis,
             correlation_analysis=correlation_analysis,
+            volatility_analysis=volatility_analysis,
             composite_score=composite,
             signal=signal,
             confidence=confidence,
-            interpretation=self.generate_interpretation(signal, composite, confidence, correlation_analysis)
+            interpretation=self.generate_interpretation(
+                signal, composite, confidence,
+                volatility_analysis, correlation_analysis
+            )
         )
 
         # Enrich report_bag
-        report_bag['rs_analysis'] = {
+        report_bag['z_rs_analysis'] = {
             'components': {
                 'vwap': vwap_analysis.score,
                 'supertrend': supertrend_analysis.score,
                 'momentum': momentum_analysis.score,
                 'volume': volume_analysis.score,
                 'correlation': correlation_analysis.score,
+                'volatility': volatility_analysis.score,
             },
             'correlation': {
                 'value': correlation_analysis.correlation,
                 'regime': correlation_analysis.regime
             },
-            'composite': composite,
-            'confidence': confidence,
+            'volatility': {
+                'asset_regime': volatility_analysis.asset_volatility_regime.value,
+                'relative_vol': volatility_analysis.relative_volatility,
+                'trend': volatility_analysis.volatility_trend
+            },
+            'composite': round(composite,5),
+            'confidence': round(confidence, 4),
             'signal': signal.name,
             'interpretation': snapshot.interpretation
         }
@@ -564,29 +738,36 @@ class MarketCorrelationAnalyzer:
             report_bag['high_confidence_entry'] = True
             report_bag['entry_reason'] = f"Strong RS: {snapshot.interpretation}"
 
-        # Entry decision logic (simplified without candlestick/zone patterns)
+        # Simplified entry conditions without OR and Gap
+
+        # Volatility contraction with bullish alignment
+        if (volatility_analysis.volatility_divergence == "contracting" and
+                volatility_analysis.asset_volatility_regime == VolatilityRegime.LOW and
+                supertrend_analysis.alignment == TrendAlignment.BOTH_BULLISH):
+            if composite > 0.25:
+                logger.debug(f"{ticker}: ENTRY - Volatility contraction breakout setup")
+                return True, high_confidence_entry, signal, vwap_relative_strength, snapshot
+
+        # Standard entry conditions
         if signal in (RelativeStrengthSignal.BEST, RelativeStrengthSignal.BETTER) and confidence >= 0.6:
             logger.debug(f"{ticker}: ENTRY SIGNAL - {signal.name} (Score: {composite:.3f}, Conf: {confidence:.1%})")
-            return True, high_confidence_entry, signal, vwap_relative_strength
+            return True, high_confidence_entry, signal, vwap_relative_strength, snapshot
 
         if signal == RelativeStrengthSignal.GOOD and confidence >= 0.75:
-            logger.debug(
-                f"{ticker}: ENTRY SIGNAL - High confidence {signal.name} (Score: {composite:.3f}, Conf: {confidence:.1%})")
-            return True, high_confidence_entry, signal, vwap_relative_strength
+            logger.debug(f"{ticker}: ENTRY SIGNAL - High confidence {signal.name}")
+            return True, high_confidence_entry, signal, vwap_relative_strength, snapshot
 
         if signal == RelativeStrengthSignal.NEUTRAL:
             logger.debug(f"{ticker}: Neutral composite — forcing no entry.")
-            return False, False, signal, vwap_relative_strength
+            return False, False, signal, vwap_relative_strength, snapshot
 
         logger.debug(f"{ticker}: No entry - {signal.name} (Score: {composite:.3f}, Conf: {confidence:.1%})")
-        return False, high_confidence_entry, signal, vwap_relative_strength
+        return False, high_confidence_entry, signal, vwap_relative_strength, snapshot
 
-    def generate_interpretation(self,
-                                signal: RelativeStrengthSignal,
-                                composite: float,
-                                confidence: float,
+    def generate_interpretation(self, signal: RelativeStrengthSignal, composite: float, confidence: float,
+                                volatility_analysis: VolatilityAnalysis = None,
                                 correlation_analysis: CorrelationAnalysis = None) -> str:
-        """Generate interpretation without candlestick and zone context"""
+        """Generate interpretation without OR and Gap context"""
         parts = []
 
         if signal == RelativeStrengthSignal.BEST:
@@ -596,9 +777,13 @@ class MarketCorrelationAnalyzer:
         else:
             parts.append(f"{signal.name} (Score: {composite:.2f})")
 
-        # Correlation information
-        if correlation_analysis is not None:
+        # Volatility context
+        if volatility_analysis:
             parts.append(
-                f"Corr {correlation_analysis.correlation:.2f} — {correlation_analysis.regime.replace('_', ' ')}")
+                f"Vol: {volatility_analysis.asset_volatility_regime.value} ({volatility_analysis.volatility_trend})")
+
+        # Correlation
+        if correlation_analysis:
+            parts.append(f"Corr {correlation_analysis.correlation:.2f}")
 
         return " | ".join(parts)

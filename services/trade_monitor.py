@@ -544,7 +544,7 @@ class TradeMonitor:
 
             if r_now >= 1.25 and (not position.partial_taken_r1_2) :
                 position.partial_taken_r1_2 = True
-                position.stop_loss = (position.entry_price + position.actual_stop_loss) / 2
+                position.stop_loss = self._breakeven_price(position, -0.5)
                 await self.position_repo.reduce_position_quantity(position.request_id, position.quantity, position.stop_loss, position.partial_taken_r1_2)
 
             # if r_now >= 1.6 and (not position.moved_to_breakeven):

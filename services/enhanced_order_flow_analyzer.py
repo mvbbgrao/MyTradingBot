@@ -622,14 +622,14 @@ class EnhancedOrderFlowAnalyzer(OrderFlowAnalyzer):
 
     def _get_enhanced_weights(self) -> Dict[str, float]:
         w = {
-            'microstructure': 0.23,
-            'absorption': 0.05,
-            'divergence': 0.10,
-            'momentum': 0.17,
+            'microstructure': 0.22,
+            'absorption': 0.09,
+            'divergence': 0.09,
+            'momentum': 0.18,
             'delta_regime': 0.10,
-            'volume_profile': 0.07,
+            'volume_profile': 0.10,
             'market_structure': 0.05,
-            'candlestick': float(getattr(self, 'pattern_weight', 0.23)),
+            'candlestick': float(getattr(self, 'pattern_weight', 0.17)),
         }
         s = sum(w.values()) or 1.0
         return {k: v / s for k, v in w.items()}

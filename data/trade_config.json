@@ -8,7 +8,7 @@
   "min_position_size": 180,
   "risk_amount": 135,
   "max_risk_amount": 200,
-  "adx_ignore_candles": 6,
-  "ema39_vwap_bands_check": true,
+  "adx_ignore_candles": 8,
+  "ema39_vwap_bands_check": false,
   "use_spy_correlation" : true
 }
