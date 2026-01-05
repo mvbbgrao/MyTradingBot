@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, auto
 from datetime import datetime
 from typing import Optional
 import uuid
@@ -7,10 +7,33 @@ import uuid
 from services.candle_models import Candle
 
 
-class TradeDirection(Enum):
+class TradeSide(Enum):
     LONG = "LONG"
     SHORT = "SHORT"
 
+class VolumeBucket(Enum):
+    VERY_LOW = "VERY_LOW"    # Holiday / dead tape
+    LOW = "LOW"              # Choppy, mean reversion
+    MEDIUM = "MEDIUM"        # Healthy participation
+    HIGH = "HIGH"            # Strong trend day
+    VERY_HIGH = "VERY_HIGH"  # Exhaustion / panic / FOMO
+
+
+class IntradayBias(Enum):
+    """VWAP-based intraday bias - captures real-time momentum."""
+    BULLISH = auto()
+    BEARISH = auto()
+    NEUTRAL = auto()
+    UNKNOWN = auto()
+
+class MarketRegimeState(Enum):
+    """Intraday EMA39 regime state machine."""
+    BULL = auto()
+    BULL_TRANSITION = auto()
+    BEAR = auto()
+    BEAR_TRANSITION = auto()
+    RANGE = auto()
+    UNKNOWN = auto()
 class ExitReason(Enum):
     STOP_LOSS = "STOP_HIT"
     TARGET = "TARGET_HIT"
@@ -24,7 +47,7 @@ class TradePosition:
     symbol: str
     entry_price: float
     quantity: int
-    direction: TradeDirection
+    direction: TradeSide
     entry_time: datetime
     request_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     stop_loss: Optional[float] = None

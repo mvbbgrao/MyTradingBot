@@ -4,7 +4,7 @@ from typing import Optional
 from enum import Enum
 import pytz
 import sqlite3
-from typing import List, Dict
+from typing import List, Dict, Any
 import aiohttp
 from scipy.stats import alpha
 
@@ -34,6 +34,32 @@ class ZigZagSignal:
     resistance: Optional[float] = None
     support: Optional[float] = None
 
+class VWAPBucket(Enum):
+    AT_VWAP = "at_vwap"                      # Price at VWAP (neutral)
+    INSIDE_1S = "inside_1s"                  # Within 1 std dev of VWAP
+    BETWEEN_1S_2S_ABOVE = "between_1s_2s_above"  # 1-2 std dev above VWAP
+    BETWEEN_1S_2S_BELOW = "between_1s_2s_below"  # 1-2 std dev below VWAP
+    ABOVE_2S = "above_2s"                    # > 2 std dev above (stretched)
+    BELOW_2S = "below_2s"                    # > 2 std dev below (stretched)
+    NO_BANDS = "no_bands"                    # VWAP bands not available
+
+class MMR(Enum):
+    MOMENTUM_UP = "MOMENTUM_UP"  # Momentum Up
+    MOMENTUM_DOWN = "MOMENTUM_DOWN"  # Momentum Down
+    ROTATION_OR_BALANCE = "ROTATION_OR_BALANCE"  # Rotation / Balance
+    EXHAUSTION_REVERSE_PRONE = "EXHAUSTION_REVERSE_PRONE"  # Exhaustion / Reversal-prone
+    DEFENSIVE_CHOP_RISK = "DEFENSIVE_CHOP_RISK"  # Defensive / Chop-risk
+@dataclass
+class FlowState:
+    direction: str            # "bull"|"bear"|"neutral"
+    energy: float             # 0..100
+    confidence: float         # 0..100 (reuse delta_confidence)
+    momentum: float           # [-1,1]
+    delta_trend: float        # signed slope
+    weighted_delta_recent: float
+    avg_bp_recent: float
+    rvol: float = 1.0  # relative volume (1.0 = normal)  ← NEW
+    rvol_mult: float = 1.0  # energy multiplier applied       ← NEW
 @dataclass
 class Candle:
     """Represents a single candlestick"""
@@ -43,7 +69,7 @@ class Candle:
     low: float
     close: float
     volume: int
-    timeframe: int = 15
+    timeframe: int  # e.g., '5min', '15min'
     vwap: Optional[float] = None  # Volume Weighted Average Price
     vwap_upper: Optional[float] = None
     vwap_lower: Optional[float] = None
@@ -51,15 +77,42 @@ class Candle:
     ema8: Optional[float] = None
     ema20: Optional[float] = None
     ema39: Optional[float] = None
+    ema50: Optional[float] = None
+    ema39_slope: Optional[float] = None
+    ema50_slope: Optional[float] = None
     zSignal: Optional[ZigZagSignal] = None
     atr: Optional[float] = None
     supertrend: int = 0  # +1 uptrend, -1 downtrend (filled earlier)
     tsl: Optional[float] = None
+
+    # indicator fields (filled by your ADX calculation)
     di_plus: Optional[float] = None
     di_minus: Optional[float] = None
     adx: Optional[float] = None
     adx_sma: Optional[float] = None
 
+    swing_high: Optional[float] = None
+    swing_low: Optional[float] = None
+
+    band_width: Optional[float] = None
+    band_width_pct: Optional[float] = None
+    width_to_atr_ratio: Optional[float] = None
+    touches_upper: bool = False
+    touches_lower: bool = False
+    price_vs_vwap: Optional[float] = None
+    rsi : Optional[float] = None
+    # =========================================================================
+    # RVOL FIELDS (from candle_15min table)
+    # =========================================================================
+    slot_index: Optional[int] = None  # Intraday slot number (0-25 for 15min RTH)
+    cum_volume: Optional[int] = None  # Cumulative volume from open
+    rvol_slot_20: Optional[float] = None  # This slot vol / 20-day avg slot vol
+    rvol_slot_baseline_20: Optional[float] = None  # 20-day avg volume for this slot
+    rvol_cum_20: Optional[float] = None  # Cum vol / 20-day avg cum vol at this time
+    rvol_cum_baseline_20: Optional[float] = None  # 20-day avg cum volume at this time
+    intraday_rvol_20: Optional[float] = None  # Today vol so far / 20-day avg daily vol
+    avg_daily_volume_20: Optional[float] = None  # 20-day average daily volume
+    pct_of_day_typical: Optional[float] = None  # % of typical daily volume traded
     # ========= Derived 1-bar geometry (cheap, per-candle) =========
     # These let you avoid re-deriving basics for every detector.
     range: Optional[float] = None      # high - low
@@ -85,7 +138,7 @@ class Candle:
     vol_std: Optional[float] = None    # rolling std volume
     vol_z: Optional[float] = None      # (volume - vol_mean) / max(vol_std, eps)
 
-
+    cum_vol: Optional[float] = None   # cumulative volume over your chosen lookback (or since session start)
 
     # ========= Volatility / regime context =========
     # Helpful for “small progress vs ATR/range” checks.
@@ -117,7 +170,19 @@ class Candle:
     lookback_used: Optional[int] = None        # e.g., divergence/volume lookback actually used
     notes: Optional[str] = None                # free-form debug/explainability text
 
-
+    # ========= Order Flow Analysis Extended Fields =========
+    volume_profile: Optional[Dict] = None              # Volume profile analysis data
+    order_flow_imbalance: Optional[Dict] = None        # Order flow imbalance metrics
+    market_structure_context: Optional[Dict] = None    # Market structure context data
+    delta_confidence_components: Optional[Dict] = None # Delta confidence breakdown components
+    # Added to Candle dataclass (line 171)
+    flow_state: Optional[FlowState] = None  # FlowState snapshot (direction, energy, confidence, momentum, etc.)
+    exhaustion_score: Optional[float] = None  # Exhaustion/stretch score (0-100)
+    intraday_mmr: Optional[MMR] = None  # Intraday MMR regime classification
+    effective_mmr: Optional[MMR] = None  # Combined daily + intraday MMR
+    candlestick_context: Optional[Any] = None  # CandlestickContext dataclass
+    pattern_confluence: Optional[bool] = None  # Pattern aligns with order flow direction
+    vwap_bucket: Optional[VWAPBucket] = None  # VWAPBucket enum
     session_id: Optional[str] = None          # e.g., '2025-09-15' in exchange TZ
     in_rth: Optional[bool] = None             # True if in Regular Trading Hours
     cum_delta_session: Optional[float] = None # cumulative delta for *this* session only
@@ -126,17 +191,71 @@ class Candle:
     vol_z_session: Optional[float] = None
     session_index: Optional[int] = None       # 0-based index within today's session
 
+
+    # =========================================================================
+    # RVOL PROPERTIES (convenience methods)
+    # =========================================================================
+
+    @property
+    def rvol(self) -> float:
+        """
+        Primary RVOL metric - uses slot-based RVOL for most accurate comparison.
+        Falls back to cumulative or intraday if slot not available.
+        """
+        if self.rvol_slot_20 is not None:
+            return self.rvol_slot_20
+        if self.rvol_cum_20 is not None:
+            return self.rvol_cum_20
+        if self.intraday_rvol_20 is not None:
+            return self.intraday_rvol_20
+        return 0.0
+
+    @property
+    def is_high_rvol(self) -> bool:
+        """Check if RVOL >= 1.5 (moderate threshold)."""
+        return self.rvol >= 1.5
+
+    @property
+    def is_very_high_rvol(self) -> bool:
+        """Check if RVOL >= 2.0 (strong threshold)."""
+        return self.rvol >= 2.0
+
+    @property
+    def rvol_strength(self) -> str:
+        """Categorize RVOL strength."""
+        r = self.rvol
+        if r >= 3.0:
+            return "EXTREME"
+        elif r >= 2.0:
+            return "VERY_HIGH"
+        elif r >= 1.5:
+            return "HIGH"
+        elif r >= 1.0:
+            return "NORMAL"
+        elif r >= 0.5:
+            return "LOW"
+        else:
+            return "VERY_LOW"
+
+    @property
+    def volume_participation(self) -> float:
+        """What % of typical daily volume has traded (0-100+)."""
+        if self.pct_of_day_typical is not None:
+            return self.pct_of_day_typical * 100
+        return 0.0
     @property
     def typical_price(self) -> float:
         """Calculate typical price (HLC/3)"""
         return (self.high + self.low + self.close) / 3
-
     @property
     def is_upper_wick_long(self) -> bool:
         return self.high - max(self.open, self.close) > self.range_size * 0.3
 
+
     def has_upper_wick_long(self, threshold = 0.2) -> bool:
         return self.high - max(self.open, self.close) > self.range_size * threshold
+
+
     @property
     def is_z_bull_bar(self) -> bool:
         """
@@ -214,11 +333,8 @@ class Candle:
 
         # For bear bar: body should be large AND close should be near the low
         return (body_ratio >= body_threshold) and (close_position <= close_threshold) and volume_ok
-    # @property
-    # def is_bull_bar(self) -> bool:
-    #     return self.close > self.open and self.body_size > self.range_size * 0.5
     @property
-    def is_bull_bar( self) -> bool:
+    def is_bull_bar(self) -> bool:
         """
         Check if a candle is a NEUTRAL bull bar.
 
@@ -278,7 +394,7 @@ class Candle:
             bool: True if candle qualifies as a strong bull bar, else False.
         """
         avg_volume = None
-        body_threshold= 0.6
+        body_threshold = 0.6
         close_threshold = 0.7
         # Avoid division by zero
         if self.high == self.low:
@@ -339,8 +455,10 @@ class Candle:
             volume_ok = self.volume >= avg_volume
 
         return (body_ratio >= body_threshold) and (close_position >= close_threshold) and volume_ok
+
     @property
     def is_bear_bar(self) -> bool:
+
         return self.close < self.open and (self.body_size > self.range_size * 0.5 or (self.body_size > self.range_size * 0.35 and self.is_upper_wick_long ) )
 
 
@@ -470,6 +588,7 @@ class Candle:
                 ((self.low - tolerance <= support_level) & (self.low + self.range_size* 0.25>= support_level) & (self.close > support_level + 2* tolerance))
         ) and self.is_bull_bar
         return on_support
+
 
 
 # Run the examples

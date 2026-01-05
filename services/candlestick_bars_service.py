@@ -1,6 +1,21 @@
+"""
+CandleStickBarService - Simplified
+
+Fetches candles from PostgreSQL (candles_5min, candles_15min) with full indicator support:
+- OHLCV + VWAP with bands
+- EMAs (8, 20, 39, 50) with slopes
+- ATR (intraday)
+- RVOL metrics (slot-based, cumulative, intraday)
+- Slot index for time-of-day analysis
+
+First hour 1-min bars: Real-time only with VWAP and RVOL (no EMAs).
+
+Daily context (IB metrics, volatility ratios) is provided by DailyStatsService.
+"""
+
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
-from typing import List, Dict, Optional, Protocol, Tuple
+from typing import List, Dict, Optional, Tuple
 import statistics
 import math
 from enum import Enum
@@ -10,14 +25,11 @@ import numpy as np
 import pandas as pd
 import pytz
 import aiohttp
-import talib as ta
-from prompt_toolkit.key_binding.bindings.emacs import load_emacs_shift_selection_bindings
 import psycopg2
 from psycopg2.extensions import connection as PgConnection
 
 from services.candle_models import Candle, ZigZagSignal, ZigZagState, ZigZagSignalType
-from services.order_flow_analyzer import OrderFlowAnalyzer
-from services.zigzag_service import ZigZagIndicator
+from services.daily_stats_service import DailyStatsService, DailyStats
 from config.settings import (
     DATABASE_PATH, API_KEY, API_SECRET, BASE_URL,
     LOG_LEVEL, TRADERPOST_URL, TICKERS_FILE
@@ -27,7 +39,7 @@ from config.settings import (
 class CandleStickBarService:
     def __init__(self, db_path: str):
         """
-        db_path is now treated as a Postgres DSN string, e.g.
+        db_path is a Postgres DSN string, e.g.
         'dbname=market_data user=postgres password=xxx host=localhost port=5432'
         """
         self.headers = {
@@ -38,27 +50,247 @@ class CandleStickBarService:
         self._cache = {}  # { (symbol, timeframe): [bars] }
         self.pst_tz = pytz.timezone('US/Pacific')
         self.est_tz = pytz.timezone('US/Eastern')
+        self.utc_tz = pytz.UTC
 
         # Market hours in PST (6:30 AM to 1:00 PM PST)
         self.market_start_pst = time(6, 30)
         self.market_end_pst = time(13, 0)
 
+        # DailyStatsService for daily context
+        self.daily_stats_service = DailyStatsService(db_path)
+
+        # IB candle cache: { symbol: {'date': date, 'candle': Candle} }
+        self._ib_candle_cache: Dict[str, Dict] = {}
+
+        # First hour RVOL baselines cache: { symbol: {'date': date, 'baselines': Dict} }
+        self._first_hour_rvol_cache: Dict[str, Dict] = {}
+
+        # First hour candles cache: { symbol: {'date': date, 'candles': List[Candle]} }
+        self._first_hour_candles_cache: Dict[str, Dict] = {}
+
+    # -----------------------------------------------------------------------
+    # Connection & Market Hours
+    # -----------------------------------------------------------------------
+
     def _get_connection(self) -> PgConnection:
         """Get a PostgreSQL connection."""
         return psycopg2.connect(self.db_path)
+
+    def _normalize_timestamp(self, ts: datetime) -> datetime:
+        """
+        Normalize timestamp to consistent UTC format using pytz.UTC.
+        Handles: naive timestamps, pandas UTC, Python timezone.utc, +00:00 offset.
+        """
+        if ts.tzinfo is None:
+            # Assume naive timestamps are UTC
+            return self.utc_tz.localize(ts)
+
+        # Convert to pytz UTC for consistency
+        return ts.astimezone(self.utc_tz)
 
     def is_market_hours(self) -> bool:
         """Check if current time is within market hours (6:30 AM to 1:00 PM PST)."""
         now_pst = datetime.now(self.pst_tz).time()
 
-        # Check if it's a weekday (Monday = 0, Sunday = 6)
-        if datetime.now(self.pst_tz).weekday() >= 5:  # Saturday or Sunday
+        if datetime.now(self.pst_tz).weekday() >= 5:
             return False
 
         return self.market_start_pst <= now_pst <= self.market_end_pst
 
+    def is_first_hour(self) -> bool:
+        """Check if current time is within first hour (9:30 AM - 10:30 AM ET)."""
+        now_et = datetime.now(self.est_tz)
+
+        if now_et.weekday() >= 5:
+            return False
+
+        current_time = now_et.time()
+        return time(9, 30) <= current_time < time(10, 30)
+
+    def is_ib_complete(self) -> bool:
+        """Check if IB period (first 15 min) is complete."""
+        now_et = datetime.now(self.est_tz)
+        return now_et.time() >= time(9, 45)
+
+    def is_bar_in_market_hours(self, timestamp: datetime) -> bool:
+        """Check if a bar timestamp is within market hours."""
+        # Normalize to UTC first, then convert to PST
+        ts_utc = self._normalize_timestamp(timestamp)
+        pst_time = ts_utc.astimezone(self.pst_tz)
+        bar_time = pst_time.time()
+
+        if pst_time.weekday() >= 5:
+            return False
+
+        return self.market_start_pst <= bar_time <= self.market_end_pst
+
+    # -----------------------------------------------------------------------
+    # Slot Index Computation
+    # -----------------------------------------------------------------------
+
+    def _compute_slot_index(self, timestamp: datetime, interval_minutes: int = 15) -> Optional[int]:
+        """Compute slot_index from timestamp (0-based from market open)."""
+        if timestamp.tzinfo is None:
+            ts_utc = self.utc_tz.localize(timestamp)
+        else:
+            ts_utc = timestamp
+
+        ts_et = ts_utc.astimezone(self.est_tz)
+        total_min = ts_et.hour * 60 + ts_et.minute
+        start, end = 9 * 60 + 30, 16 * 60  # 9:30 AM to 4:00 PM ET
+
+        if total_min < start or total_min >= end:
+            return None
+
+        return int((total_min - start) // interval_minutes)
+
+    def _compute_first_hour_slot_index(self, timestamp: datetime) -> Optional[int]:
+        """
+        Compute slot_index for first hour 1-min bars (0-59).
+        Slot 0 = 9:30 AM ET, Slot 59 = 10:29 AM ET
+        """
+        if timestamp.tzinfo is None:
+            ts_utc = self.utc_tz.localize(timestamp)
+        else:
+            ts_utc = timestamp
+
+        ts_et = ts_utc.astimezone(self.est_tz)
+        total_min = ts_et.hour * 60 + ts_et.minute
+
+        start_min = 9 * 60 + 30  # 570
+        end_min = 10 * 60 + 30   # 630
+
+        if total_min < start_min or total_min >= end_min:
+            return None
+
+        return total_min - start_min
+
+    # -----------------------------------------------------------------------
+    # RVOL Baselines
+    # -----------------------------------------------------------------------
+
+    def get_rvol_baselines(self, symbol: str, timeframe: str = "15min") -> Dict[int, Dict[str, float]]:
+        """
+        Fetch RVOL baselines per slot from DB for 5min/15min bars.
+        """
+        table_name = f"candles_{timeframe}"
+        baselines: Dict[int, Dict[str, float]] = {}
+
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+
+            query = f"""
+                SELECT DISTINCT ON (slot_index)
+                    slot_index,
+                    rvol_slot_baseline_20,
+                    rvol_cum_baseline_20
+                FROM {table_name}
+                WHERE symbol = %s 
+                    AND slot_index IS NOT NULL
+                    AND rvol_slot_baseline_20 IS NOT NULL
+                ORDER BY slot_index, timestamp DESC
+            """
+            cursor.execute(query, (symbol.upper(),))
+            rows = cursor.fetchall()
+
+            for row in rows:
+                slot_idx = int(row[0])
+                baselines[slot_idx] = {
+                    'slot_baseline': float(row[1]) if row[1] else 0.0,
+                    'cum_baseline': float(row[2]) if row[2] else 0.0,
+                }
+
+            cursor.close()
+            conn.close()
+
+            return baselines
+
+        except Exception as e:
+            print(f"Error fetching RVOL baselines for {symbol}: {e}")
+            return {}
+
+    def get_first_hour_rvol_baselines(self, symbol: str) -> Dict[int, Dict[str, float]]:
+        """
+        Fetch RVOL baselines per 1-min slot from candles_1min_first_hour.
+        Caches per symbol per day.
+        """
+        today = datetime.now(self.est_tz).date()
+        cache_key = symbol.upper()
+
+        # Check cache
+        if cache_key in self._first_hour_rvol_cache:
+            cached = self._first_hour_rvol_cache[cache_key]
+            if cached['date'] == today:
+                return cached['baselines']
+
+        baselines: Dict[int, Dict[str, float]] = {}
+
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+
+            query = """
+                SELECT DISTINCT ON (slot_index)
+                    slot_index,
+                    rvol_slot_baseline_20,
+                    rvol_cum_baseline_20
+                FROM candles_1min_first_hour
+                WHERE symbol = %s 
+                    AND slot_index IS NOT NULL
+                    AND rvol_slot_baseline_20 IS NOT NULL
+                ORDER BY slot_index, timestamp DESC
+            """
+            cursor.execute(query, (symbol.upper(),))
+            rows = cursor.fetchall()
+
+            for row in rows:
+                slot_idx = int(row[0])
+                baselines[slot_idx] = {
+                    'slot_baseline': float(row[1]) if row[1] else 0.0,
+                    'cum_baseline': float(row[2]) if row[2] else 0.0,
+                }
+
+            cursor.close()
+            conn.close()
+
+            # Cache it
+            self._first_hour_rvol_cache[cache_key] = {
+                'date': today,
+                'baselines': baselines
+            }
+
+            return baselines
+
+        except Exception as e:
+            print(f"Error fetching first hour RVOL baselines for {symbol}: {e}")
+            return {}
+
+    # -----------------------------------------------------------------------
+    # IB Candle Cache
+    # -----------------------------------------------------------------------
+
+    def get_ib_candle(self, symbol: str) -> Optional[Candle]:
+        """
+        Get cached IB candle for symbol (today only).
+        Returns Candle object with all indicators.
+        """
+        today = datetime.now(self.est_tz).date()
+        cache_key = symbol.upper()
+
+        if cache_key in self._ib_candle_cache and self._ib_candle_cache[cache_key]['date'] == today:
+            return self._ib_candle_cache[cache_key]['candle']
+
+        return None
+
+    # -----------------------------------------------------------------------
+    # Database Bars (5min / 15min)
+    # -----------------------------------------------------------------------
+
     def get_database_bars(self, symbol: str, timeframe: str = "15min", limit: int = 100) -> List[Dict]:
-        """Fetch bars from Postgres with EMA values."""
+        """
+        Fetch bars from Postgres with ALL indicator values.
+        """
         table_name = f"candles_{timeframe}"
 
         try:
@@ -66,7 +298,15 @@ class CandleStickBarService:
             cursor = conn.cursor()
 
             query = f"""
-                SELECT timestamp, open, high, low, close, volume, vwap, ema_8, ema_20, ema_39
+                SELECT 
+                    timestamp, open, high, low, close, volume, vwap,
+                    ema_8, ema_20, ema_39, ema_50,
+                    ema_39_slope, ema_50_slope,
+                    atr,
+                    slot_index, cum_volume,
+                    rvol_slot_20, rvol_slot_baseline_20,
+                    rvol_cum_20, rvol_cum_baseline_20,
+                    intraday_rvol_20, avg_daily_volume_20, pct_of_day_typical
                 FROM {table_name}
                 WHERE symbol = %s
                 ORDER BY timestamp DESC
@@ -77,8 +317,9 @@ class CandleStickBarService:
 
             bars: List[Dict] = []
             for row in rows:
-                # row[0] will be a datetime from psycopg2; pandas can still parse it
                 ts = pd.to_datetime(row[0], utc=True).to_pydatetime()
+                # Normalize to pytz UTC for consistency
+                ts = self._normalize_timestamp(ts)
                 bars.append({
                     'timestamp': ts,
                     'open': float(row[1]),
@@ -86,16 +327,28 @@ class CandleStickBarService:
                     'low': float(row[3]),
                     'close': float(row[4]),
                     'volume': int(row[5]),
-                    'vwap': float(row[6]) if row[6] is not None else 0.0,
+                    'vwap': float(row[6]) if row[6] is not None else None,
                     'ema8': float(row[7]) if row[7] is not None else None,
                     'ema20': float(row[8]) if row[8] is not None else None,
                     'ema39': float(row[9]) if row[9] is not None else None,
+                    'ema50': float(row[10]) if row[10] is not None else None,
+                    'ema39_slope': float(row[11]) if row[11] is not None else None,
+                    'ema50_slope': float(row[12]) if row[12] is not None else None,
+                    'atr': float(row[13]) if row[13] is not None else None,
+                    'slot_index': int(row[14]) if row[14] is not None else None,
+                    'cum_volume': int(row[15]) if row[15] is not None else None,
+                    'rvol_slot_20': float(row[16]) if row[16] is not None else None,
+                    'rvol_slot_baseline_20': float(row[17]) if row[17] is not None else None,
+                    'rvol_cum_20': float(row[18]) if row[18] is not None else None,
+                    'rvol_cum_baseline_20': float(row[19]) if row[19] is not None else None,
+                    'intraday_rvol_20': float(row[20]) if row[20] is not None else None,
+                    'avg_daily_volume_20': float(row[21]) if row[21] is not None else None,
+                    'pct_of_day_typical': float(row[22]) if row[22] is not None else None,
                 })
 
             cursor.close()
             conn.close()
 
-            # Reverse to get chronological order (oldest first)
             bars.reverse()
             return bars
 
@@ -106,77 +359,71 @@ class CandleStickBarService:
             print(f"Error fetching database bars for {symbol}: {e}")
             return []
 
-    async def get_session_bars(self, symbol: str, timeframe: str) -> List[Candle]:
-        """Fetch real-time bars from Alpaca API without EMA or VWAP calculations."""
+    # -----------------------------------------------------------------------
+    # Slope Calculation
+    # -----------------------------------------------------------------------
+
+    def _calculate_slope(self, values: List[float], lookback: int = 5) -> float:
+        """Calculate slope using linear regression over the last N values."""
+        if len(values) < 2:
+            return 0.0
+
+        window = values[-lookback:] if len(values) >= lookback else values
+        n = len(window)
+
+        if n < 2:
+            return 0.0
+
+        x_values = list(range(n))
+        y_values = window
+
+        x_mean = sum(x_values) / n
+        y_mean = sum(y_values) / n
+
+        numerator = sum((x_values[j] - x_mean) * (y_values[j] - y_mean) for j in range(n))
+        denominator = sum((x_values[j] - x_mean) ** 2 for j in range(n))
+
+        if denominator == 0:
+            return 0.0
+
+        return round(numerator / denominator, 6)
+
+    # -----------------------------------------------------------------------
+    # Real-time Bars (5min / 15min)
+    # -----------------------------------------------------------------------
+
+    async def get_realtime_bars(
+        self,
+        symbol: str,
+        timeframe: str,
+        last_ema8: float,
+        last_ema20: float,
+        last_ema39: float,
+        last_ema50: float = 0.0,
+        last_atr: float = 0.0,
+        atr_period: int = 14,
+        ema39_history_seed: Optional[List[float]] = None,
+        ema50_history_seed: Optional[List[float]] = None,
+        rvol_baselines: Optional[Dict[int, Dict[str, float]]] = None,
+        avg_daily_volume: float = 0.0,
+        load_history: bool = False
+    ) -> List[Dict]:
+        """
+        Fetch real-time bars from Alpaca API and calculate indicators incrementally.
+        Also caches IB candle once complete.
+        """
         url = f"{BASE_URL}/stocks/bars"
-        utc = pytz.UTC
-        today = datetime.now(self.pst_tz).date()
-
-        dt_pst = self.pst_tz.localize(datetime.combine(today, time(6, 30)))
-        dt_utc = dt_pst.astimezone(utc)
-
-        params = {
-            'symbols': symbol,
-            'timeframe': timeframe,
-            'start': dt_utc.isoformat(),
-            'end': datetime.now(utc).isoformat(),
-            'adjustment': 'raw',
-            'sort': 'asc'
-        }
-
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=self.headers, params=params) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        candles: List[Candle] = []
-                        current_time_utc = datetime.now(utc)
-
-                        if symbol in data.get('bars', {}):
-                            for bar in data['bars'][symbol]:
-                                utc_time = datetime.fromisoformat(bar['t'].replace('Z', '+00:00'))
-
-                                # Skip bars that are too recent
-                                time_diff_seconds = (current_time_utc - utc_time).total_seconds()
-                                if time_diff_seconds < int(timeframe[:-3]) * 60 - 0.1:
-                                    continue
-
-                                candle = Candle(
-                                    timestamp=utc_time,
-                                    open=float(bar['o']),
-                                    high=float(bar['h']),
-                                    low=float(bar['l']),
-                                    close=float(bar['c']),
-                                    volume=int(bar['v'])
-                                )
-                                candles.append(candle)
-
-                            candles.sort(key=lambda x: x.timestamp)
-
-                        return candles
-                    else:
-                        print(f"Error fetching bars for {symbol}: {response.status}")
-                        return []
-        except Exception as e:
-            print(f"Exception fetching bars for {symbol}: {e}")
-            return []
-
-    async def get_realtime_bars(self, symbol: str, timeframe: str, last_ema8: float, last_ema20: float,
-                                last_ema39: float, load_history: bool = False) -> List[Dict]:
-        """Fetch real-time bars from Alpaca API and calculate VWAP and incremental EMAs."""
-        url = f"{BASE_URL}/stocks/bars"
-        utc = pytz.UTC
         today = datetime.now(self.pst_tz).date()
         if load_history:
             today -= timedelta(days=5)
         dt_pst = self.pst_tz.localize(datetime.combine(today, time(6, 30)))
-        dt_utc = dt_pst.astimezone(utc)
+        dt_utc = dt_pst.astimezone(self.utc_tz)
 
         params = {
             'symbols': symbol,
             'timeframe': timeframe,
             'start': dt_utc.isoformat(),
-            'end': datetime.now(utc).isoformat(),
+            'end': datetime.now(self.utc_tz).isoformat(),
             'adjustment': 'raw',
             'sort': 'asc'
         }
@@ -184,143 +431,227 @@ class CandleStickBarService:
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(url, headers=self.headers, params=params) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        bars: List[Dict] = []
-                        current_time_utc = datetime.now(utc)
-
-                        if symbol in data.get('bars', {}):
-                            raw_bars: List[Dict] = []
-
-                            # First pass: collect and filter bars
-                            for bar in data['bars'][symbol]:
-                                utc_time = datetime.fromisoformat(bar['t'].replace('Z', '+00:00'))
-
-                                # Skip bars that are too recent
-                                time_diff_seconds = (current_time_utc - utc_time).total_seconds()
-                                if time_diff_seconds < int(timeframe[:-3]) * 60 - 0.1:
-                                    continue
-
-                                raw_bars.append({
-                                    'timestamp': utc_time,
-                                    'open': float(bar['o']),
-                                    'high': float(bar['h']),
-                                    'low': float(bar['l']),
-                                    'close': float(bar['c']),
-                                    'volume': int(bar['v'])
-                                })
-
-                            raw_bars.sort(key=lambda x: x['timestamp'])
-
-                            cumulative_pv = 0
-                            cumulative_volume = 0
-                            cumulative_pv2 = 0.0
-                            vwap_data: List[Tuple[float, int]] = []
-                            current_ema8 = last_ema8 if last_ema8 else None
-                            current_ema20 = last_ema20 if last_ema20 else None
-                            current_ema39 = last_ema39 if last_ema39 else None
-                            vwap_history: List[float] = []
-
-                            slope_periods = 2
-                            rolling_slope = 0.0
-                            alpha_8 = 2 / (8 + 1)
-                            alpha_20 = 2 / (20 + 1)
-                            alpha_39 = 2 / (39 + 1)
-
-                            for bar in raw_bars:
-                                typical_price = (bar['high'] + bar['low'] + bar['close']) / 3
-
-                                cumulative_pv += typical_price * bar['volume']
-                                cumulative_pv2 += (typical_price ** 2) * bar['volume']
-                                cumulative_volume += bar['volume']
-                                vwap_data.append((typical_price, bar['volume']))
-
-                                vwap = round(cumulative_pv / cumulative_volume, 2) if cumulative_volume > 0 else 0.00
-                                sum_squared_deviations = 0.0
-                                for price, volume in vwap_data:
-                                    deviation = price - vwap
-                                    sum_squared_deviations += (deviation ** 2) * volume
-
-                                variance = sum_squared_deviations / cumulative_volume
-                                std_dev = variance ** 0.5
-
-                                bar['vwap_upper'] = round(vwap + std_dev, 2)
-                                bar['vwap_lower'] = round(vwap - std_dev, 2)
-
-                                vwap_history.append(vwap)
-
-                                if len(vwap_history) >= slope_periods:
-                                    n = len(vwap_history)
-                                    x_values = list(range(n))
-                                    y_values = vwap_history
-
-                                    x_mean = sum(x_values) / n
-                                    y_mean = sum(y_values) / n
-
-                                    numerator = sum(
-                                        (x_values[j] - x_mean) * (y_values[j] - y_mean)
-                                        for j in range(n)
-                                    )
-                                    denominator = sum(
-                                        (x_values[j] - x_mean) ** 2 for j in range(n)
-                                    )
-
-                                    if denominator != 0:
-                                        rolling_slope = round(numerator / denominator, 4)
-
-                                close_price = bar['close']
-
-                                if current_ema8 is not None:
-                                    current_ema8 = round(
-                                        (close_price * alpha_8) + (current_ema8 * (1 - alpha_8)), 2
-                                    )
-                                else:
-                                    current_ema8 = close_price
-
-                                if current_ema20 is not None:
-                                    current_ema20 = round(
-                                        (close_price * alpha_20) + (current_ema20 * (1 - alpha_20)), 2
-                                    )
-                                else:
-                                    current_ema20 = close_price
-
-                                if current_ema39 is not None:
-                                    current_ema39 = round(
-                                        (close_price * alpha_39) + (current_ema39 * (1 - alpha_39)), 2
-                                    )
-                                else:
-                                    current_ema39 = close_price
-
-                                bar['vwap'] = vwap
-                                bar['vwap_slope'] = rolling_slope
-                                bar['ema8'] = current_ema8
-                                bar['ema20'] = current_ema20
-                                bar['ema39'] = current_ema39
-
-                                bars.append(bar)
-
-                        return bars
-                    else:
+                    if response.status != 200:
                         print(f"Error fetching bars for {symbol}: {response.status}")
                         return []
+
+                    data = await response.json()
+                    bars: List[Dict] = []
+                    current_time_utc = datetime.now(self.utc_tz)
+
+                    if symbol not in data.get('bars', {}):
+                        return []
+
+                    raw_bars: List[Dict] = []
+                    timeframe_minutes = int(timeframe.replace('Min', '').replace('min', ''))
+
+                    for bar in data['bars'][symbol]:
+                        utc_time = datetime.fromisoformat(bar['t'].replace('Z', '+00:00'))
+                        # Normalize to pytz UTC for consistency
+                        utc_time = self._normalize_timestamp(utc_time)
+
+                        time_diff_seconds = (current_time_utc - utc_time).total_seconds()
+                        if time_diff_seconds < timeframe_minutes * 60 - 0.1:
+                            continue
+
+                        raw_bars.append({
+                            'timestamp': utc_time,
+                            'open': float(bar['o']),
+                            'high': float(bar['h']),
+                            'low': float(bar['l']),
+                            'close': float(bar['c']),
+                            'volume': int(bar['v'])
+                        })
+
+                    raw_bars.sort(key=lambda x: x['timestamp'])
+
+                    # Initialize accumulators
+                    cumulative_pv = 0
+                    cumulative_volume = 0
+                    vwap_data: List[Tuple[float, int]] = []
+
+                    current_ema8 = last_ema8 if last_ema8 else None
+                    current_ema20 = last_ema20 if last_ema20 else None
+                    current_ema39 = last_ema39 if last_ema39 else None
+                    current_ema50 = last_ema50 if last_ema50 else None
+                    current_atr = last_atr if last_atr else None
+
+                    vwap_history: List[float] = []
+                    ema39_history: List[float] = list(ema39_history_seed) if ema39_history_seed else []
+                    ema50_history: List[float] = list(ema50_history_seed) if ema50_history_seed else []
+
+                    prev_close = None
+                    ema_slope_lookback = 5
+
+                    alpha_8 = 2 / (8 + 1)
+                    alpha_20 = 2 / (20 + 1)
+                    alpha_39 = 2 / (39 + 1)
+                    alpha_50 = 2 / (50 + 1)
+                    alpha_atr = 1 / atr_period
+
+                    for bar in raw_bars:
+                        typical_price = (bar['high'] + bar['low'] + bar['close']) / 3
+
+                        cumulative_pv += typical_price * bar['volume']
+                        cumulative_volume += bar['volume']
+                        vwap_data.append((typical_price, bar['volume']))
+
+                        vwap = round(cumulative_pv / cumulative_volume, 2) if cumulative_volume > 0 else 0.00
+
+                        sum_squared_deviations = sum((p - vwap) ** 2 * v for p, v in vwap_data)
+                        variance = sum_squared_deviations / cumulative_volume if cumulative_volume > 0 else 0
+                        std_dev = variance ** 0.5
+
+                        bar['vwap'] = vwap
+                        bar['vwap_upper'] = round(vwap + std_dev, 2)
+                        bar['vwap_lower'] = round(vwap - std_dev, 2)
+
+                        vwap_history.append(vwap)
+                        bar['vwap_slope'] = self._calculate_slope(vwap_history, len(vwap_history))
+
+                        close_price = bar['close']
+
+                        # EMAs
+                        if current_ema8 is not None:
+                            current_ema8 = round((close_price * alpha_8) + (current_ema8 * (1 - alpha_8)), 3)
+                        else:
+                            current_ema8 = close_price
+
+                        if current_ema20 is not None:
+                            current_ema20 = round((close_price * alpha_20) + (current_ema20 * (1 - alpha_20)), 3)
+                        else:
+                            current_ema20 = close_price
+
+                        if current_ema39 is not None:
+                            current_ema39 = round((close_price * alpha_39) + (current_ema39 * (1 - alpha_39)), 3)
+                        else:
+                            current_ema39 = close_price
+
+                        if current_ema50 is not None:
+                            current_ema50 = round((close_price * alpha_50) + (current_ema50 * (1 - alpha_50)), 3)
+                        else:
+                            current_ema50 = close_price
+
+                        bar['ema8'] = current_ema8
+                        bar['ema20'] = current_ema20
+                        bar['ema39'] = current_ema39
+                        bar['ema50'] = current_ema50
+
+                        ema39_history.append(current_ema39)
+                        ema50_history.append(current_ema50)
+
+                        bar['ema39_slope'] = self._calculate_slope(ema39_history, ema_slope_lookback)
+                        bar['ema50_slope'] = self._calculate_slope(ema50_history, ema_slope_lookback)
+
+                        # ATR
+                        if prev_close is not None:
+                            true_range = max(
+                                bar['high'] - bar['low'],
+                                abs(bar['high'] - prev_close),
+                                abs(bar['low'] - prev_close)
+                            )
+                        else:
+                            true_range = bar['high'] - bar['low']
+
+                        if current_atr is not None:
+                            current_atr = round(current_atr + alpha_atr * (true_range - current_atr), 4)
+                        else:
+                            current_atr = round(true_range, 4)
+
+                        bar['atr'] = current_atr
+                        prev_close = bar['close']
+
+                        # RVOL
+                        slot_idx = self._compute_slot_index(bar['timestamp'], timeframe_minutes)
+                        bar['slot_index'] = slot_idx
+                        bar['cum_volume'] = cumulative_volume
+
+                        if rvol_baselines and slot_idx is not None and slot_idx in rvol_baselines:
+                            baseline = rvol_baselines[slot_idx]
+                            slot_baseline = baseline.get('slot_baseline', 0)
+                            cum_baseline = baseline.get('cum_baseline', 0)
+
+                            bar['rvol_slot_20'] = round(bar['volume'] / slot_baseline, 4) if slot_baseline > 0 else None
+                            bar['rvol_slot_baseline_20'] = slot_baseline
+                            bar['rvol_cum_20'] = round(cumulative_volume / cum_baseline, 4) if cum_baseline > 0 else None
+                            bar['rvol_cum_baseline_20'] = cum_baseline
+
+                            if avg_daily_volume > 0:
+                                bar['intraday_rvol_20'] = round(cumulative_volume / avg_daily_volume, 4)
+                                bar['pct_of_day_typical'] = round(cumulative_volume / avg_daily_volume, 4)
+                            else:
+                                bar['intraday_rvol_20'] = None
+                                bar['pct_of_day_typical'] = None
+                            bar['avg_daily_volume_20'] = avg_daily_volume if avg_daily_volume > 0 else None
+                        else:
+                            bar['rvol_slot_20'] = None
+                            bar['rvol_slot_baseline_20'] = None
+                            bar['rvol_cum_20'] = None
+                            bar['rvol_cum_baseline_20'] = None
+                            if avg_daily_volume > 0:
+                                bar['intraday_rvol_20'] = round(cumulative_volume / avg_daily_volume, 4)
+                                bar['pct_of_day_typical'] = round(cumulative_volume / avg_daily_volume, 4)
+                                bar['avg_daily_volume_20'] = avg_daily_volume
+                            else:
+                                bar['intraday_rvol_20'] = None
+                                bar['pct_of_day_typical'] = None
+                                bar['avg_daily_volume_20'] = None
+
+                        bars.append(bar)
+
+                    return bars
+
         except Exception as e:
             print(f"Exception fetching bars for {symbol}: {e}")
             return []
 
-    def is_bar_in_market_hours(self, timestamp: datetime) -> bool:
-        """Check if a bar timestamp is within market hours."""
-        if timestamp.tzinfo is None:
-            timestamp = self.est_tz.localize(timestamp)
+    # -----------------------------------------------------------------------
+    # Bar to Candle Conversion
+    # -----------------------------------------------------------------------
 
-        pst_time = timestamp.astimezone(self.pst_tz)
-        bar_time = pst_time.time()
+    def _bar_to_candle(self, bar: Dict, timeframe: int) -> Candle:
+        """Convert a bar dictionary to a Candle object with all fields mapped."""
+        return Candle(
+            timestamp=bar['timestamp'],
+            open=bar['open'],
+            high=bar['high'],
+            low=bar['low'],
+            close=bar['close'],
+            volume=bar['volume'],
+            timeframe=timeframe,
+            vwap=bar.get('vwap'),
+            vwap_upper=bar.get('vwap_upper'),
+            vwap_lower=bar.get('vwap_lower'),
+            vwap_slope=bar.get('vwap_slope'),
+            ema8=bar.get('ema8'),
+            ema20=bar.get('ema20'),
+            ema39=bar.get('ema39'),
+            ema50=bar.get('ema50'),
+            ema39_slope=bar.get('ema39_slope'),
+            ema50_slope=bar.get('ema50_slope'),
+            atr=bar.get('atr'),
+            slot_index=bar.get('slot_index'),
+            cum_volume=bar.get('cum_volume'),
+            rvol_slot_20=bar.get('rvol_slot_20'),
+            rvol_slot_baseline_20=bar.get('rvol_slot_baseline_20'),
+            rvol_cum_20=bar.get('rvol_cum_20'),
+            rvol_cum_baseline_20=bar.get('rvol_cum_baseline_20'),
+            intraday_rvol_20=bar.get('intraday_rvol_20'),
+            avg_daily_volume_20=bar.get('avg_daily_volume_20'),
+            pct_of_day_typical=bar.get('pct_of_day_typical'),
+        )
 
-        if pst_time.weekday() >= 5:
-            return False
+    # -----------------------------------------------------------------------
+    # Combined Bars (5min / 15min)
+    # -----------------------------------------------------------------------
 
-        return self.market_start_pst <= bar_time <= self.market_end_pst
-
-    async def get_combined_bars(self, symbol: str, timeframe: str = "15min", limit: int = 100) -> List[Candle]:
+    async def get_combined_bars(
+        self,
+        symbol: str,
+        daily_context: DailyStats,
+        timeframe: str = "15min",
+        limit: int = 100
+    ) -> List[Candle]:
         """
         Get combined bars from database and real-time data.
         During market hours: database + real-time data
@@ -329,28 +660,64 @@ class CandleStickBarService:
         db_bars = self.get_database_bars(symbol, timeframe, limit)
         candles: List[Candle] = []
 
+        tf_minutes = 5 if timeframe == "5min" else 15
+        atr_period = 12 if timeframe == "5min" else 8
+        slope_lookback = 5
+
         if self.is_market_hours():
             latest_db_timestamp = None
             latest_bar_ema8 = None
             latest_bar_ema20 = None
             latest_bar_ema39 = None
+            latest_bar_ema50 = None
+            latest_bar_atr = None
+
+            ema39_history_seed: List[float] = []
+            ema50_history_seed: List[float] = []
 
             if db_bars:
                 latest_db_timestamp = db_bars[-1]['timestamp']
                 latest_bar_ema8 = db_bars[-1].get('ema8')
                 latest_bar_ema20 = db_bars[-1].get('ema20')
                 latest_bar_ema39 = db_bars[-1].get('ema39')
+                latest_bar_ema50 = db_bars[-1].get('ema50')
+                latest_bar_atr = db_bars[-1].get('atr')
+
+                recent_bars = db_bars[-slope_lookback:] if len(db_bars) >= slope_lookback else db_bars
+                ema39_history_seed = [b.get('ema39') for b in recent_bars if b.get('ema39') is not None]
+                ema50_history_seed = [b.get('ema50') for b in recent_bars if b.get('ema50') is not None]
+
+            rvol_baselines = self.get_rvol_baselines(symbol, timeframe)
+            avg_daily_volume = daily_context.avg_daily_volume_20 if daily_context and daily_context.avg_daily_volume_20 else 0.0
 
             load_history = len(db_bars) == 0
             rt_timeframe = timeframe.replace("min", "Min")
+
             realtime_bars = await self.get_realtime_bars(
                 symbol,
                 rt_timeframe,
                 latest_bar_ema8 or 0.0,
                 latest_bar_ema20 or 0.0,
                 latest_bar_ema39 or 0.0,
+                latest_bar_ema50 or 0.0,
+                latest_bar_atr or 0.0,
+                atr_period=atr_period,
+                ema39_history_seed=ema39_history_seed,
+                ema50_history_seed=ema50_history_seed,
+                rvol_baselines=rvol_baselines,
+                avg_daily_volume=avg_daily_volume,
                 load_history=load_history
             )
+
+            # Cache IB candle from first 15-min bar if not already cached
+            if timeframe == "15min" and realtime_bars and self.get_ib_candle(symbol) is None:
+                ib_bar = next((b for b in realtime_bars if b.get('slot_index') == 0), None)
+                if ib_bar and self.is_ib_complete():
+                    today = datetime.now(self.est_tz).date()
+                    self._ib_candle_cache[symbol.upper()] = {
+                        'date': today,
+                        'candle': self._bar_to_candle(ib_bar, 15)
+                    }
 
             combined_bars = db_bars.copy()
 
@@ -365,210 +732,214 @@ class CandleStickBarService:
                 combined_bars = combined_bars[-limit:]
 
             for bar in combined_bars:
-                candle = Candle(
-                    timestamp=bar['timestamp'],
-                    open=bar['open'],
-                    high=bar['high'],
-                    low=bar['low'],
-                    close=bar['close'],
-                    volume=bar['volume'],
-                    timeframe=5 if timeframe == "5min" else 15,
-                    vwap=bar.get('vwap'),
-                    vwap_upper=bar.get('vwap_upper'),
-                    vwap_lower=bar.get('vwap_lower'),
-                    ema8=bar.get('ema8'),
-                    ema20=bar.get('ema20'),
-                    ema39=bar.get('ema39'),
-                    vwap_slope=bar.get('vwap_slope')
-                )
-                candles.append(candle)
+                candles.append(self._bar_to_candle(bar, tf_minutes))
         else:
             for bar in db_bars:
-                candle = Candle(
-                    timestamp=bar['timestamp'],
-                    open=bar['open'],
-                    high=bar['high'],
-                    low=bar['low'],
-                    close=bar['close'],
-                    volume=bar['volume'],
-                    timeframe=5 if timeframe == "5min" else 15,
-                    vwap=bar.get('vwap'),
-                    ema8=bar.get('ema8'),
-                    ema20=bar.get('ema20'),
-                    ema39=bar.get('ema39'),
-                    vwap_slope=0.0
-                )
-                candles.append(candle)
-
-        candles.sort(key=lambda x: x.timestamp)
-
-        zInd = ZigZagIndicator()
-        zInd.calculate(symbol, candles)
-        ofa = OrderFlowAnalyzer()
-        candles = ofa.enrich_all_sessions(candles)
-
-        supertrend_indicator = SuperTrendIndicator()
-        try:
-            if timeframe == "15min":
-                atr_indicator = ATRIndicator(period=6)
-
-                for i, candle in enumerate(candles):
-                    prev_candle = candles[i - 1] if i > 0 else None
-                    atr_value = atr_indicator.add_candle(candle, prev_candle)
-                    candle.atr = atr_value
-
-                candles = supertrend_indicator.calculate(
-                    candles, atr_length=20, factor=1, ma_length=10,
-                    ma_kind="ema", backfill_initial=True
-                )
-                candles = self.calculate_adx_tv(candles)
-            else:
-                atr_indicator = ATRIndicator(period=10)
-
-                for i, candle in enumerate(candles):
-                    prev_candle = candles[i - 1] if i > 0 else None
-                    atr_value = atr_indicator.add_candle(candle, prev_candle)
-                    candle.atr = atr_value
-
-                candles = supertrend_indicator.calculate(
-                    candles, atr_length=18, factor=1.25, ma_length=8,
-                    ma_kind="ema", backfill_initial=True
-                )
-                candles = self.calculate_adx_tv(candles, 12, 10)
-        except Exception as e:
-            print(f"Error calculating SuperTrend for {symbol}: {e}")
+                candles.append(self._bar_to_candle(bar, tf_minutes))
 
         return candles
 
-    async def get_5min_bars(self, symbol: str, limit: int = 100) -> List[Candle]:
-        """Get combined 5-minute bars."""
-        return await self.get_combined_bars(symbol, "5min", limit)
-
-    async def get_15min_bars(self, symbol: str, limit: int = 100) -> List[Candle]:
-        """Get combined 15-minute bars."""
-        return await self.get_combined_bars(symbol, "15min", limit)
-
-    async def get_last_quote_async(self, session: aiohttp.ClientSession, symbol: str):
-        """Get the latest quote for a symbol."""
-        url = f"{BASE_URL}/stocks/{symbol}/quotes/latest"
-        try:
-            async with session.get(url, headers=self.headers) as response:
-                response.raise_for_status()
-                data = await response.json()
-                return data["quote"]
-        except Exception as e:
-            print(f"Error fetching quote for {symbol}: {e}")
-            return None
-
-    def calculate_adx_tv(
+    async def get_combined_bars_with_context(
         self,
-        candles: List[Candle],
-        length: int = 10,
-        avg_length: int = 9
-    ) -> List[Candle]:
+        symbol: str,
+        timeframe: str = "15min",
+        limit: int = 100
+    ) -> Tuple[List[Candle], Optional[DailyStats]]:
+        """Get combined bars along with daily bar context."""
+        daily_context = self.daily_stats_service.get_daily_stats(symbol)
+        candles = await self.get_combined_bars(symbol, daily_context, timeframe, limit)
+        return candles, daily_context
+
+    # -----------------------------------------------------------------------
+    # First Hour 1-Min Bars (Real-time Only)
+    # -----------------------------------------------------------------------
+
+    def _first_hour_bar_to_candle(self, bar: Dict) -> Candle:
+        """Convert a first hour bar dict to a Candle object."""
+        return Candle(
+            timestamp=bar['timestamp'],
+            open=bar['open'],
+            high=bar['high'],
+            low=bar['low'],
+            close=bar['close'],
+            volume=bar['volume'],
+            timeframe=1,  # 1-minute
+            vwap=bar.get('vwap'),
+            vwap_upper=bar.get('vwap_upper'),
+            vwap_lower=bar.get('vwap_lower'),
+            slot_index=bar.get('slot_index'),
+            cum_volume=bar.get('cum_volume'),
+            rvol_slot_20=bar.get('rvol_slot_20'),
+            rvol_slot_baseline_20=bar.get('rvol_slot_baseline_20'),
+            rvol_cum_20=bar.get('rvol_cum_20'),
+            rvol_cum_baseline_20=bar.get('rvol_cum_baseline_20'),
+        )
+
+    def get_cached_first_hour_candles(self, symbol: str) -> Optional[List[Candle]]:
         """
-        Calculate DI+, DI-, ADX, and SMA(ADX) using Wilder-style smoothing.
+        Get cached first hour candles for symbol (today only).
+        Returns cached candles if first hour has ended, None otherwise.
         """
-        n = len(candles)
-        if n < 2:
-            return candles
+        today = datetime.now(self.est_tz).date()
+        cache_key = symbol.upper()
 
-        results: List[Dict[str, Optional[float]]] = []
+        if cache_key in self._first_hour_candles_cache:
+            cached = self._first_hour_candles_cache[cache_key]
+            if cached['date'] == today:
+                return cached['candles']
 
-        smoothed_tr: float = 0.0
-        smoothed_dm_plus: float = 0.0
-        smoothed_dm_minus: float = 0.0
+        return None
 
-        adx_values: List[float] = []
+    def _cache_first_hour_candles(self, symbol: str, candles: List[Candle]) -> None:
+        """Cache first hour candles for a symbol."""
+        today = datetime.now(self.est_tz).date()
+        cache_key = symbol.upper()
 
-        for i, candle in enumerate(candles):
-            if i == 0:
-                di_plus = di_minus = adx = adx_sma = None
-                results.append({
-                    "di_plus": di_plus,
-                    "di_minus": di_minus,
-                    "adx": adx,
-                    "adx_sma": adx_sma,
-                })
-                candle.di_plus = di_plus
-                candle.di_minus = di_minus
-                candle.adx = adx
-                candle.adx_sma = adx_sma
-                continue
-
-            prev = candles[i - 1]
-            high = candle.high
-            low = candle.low
-            close = candle.close
-
-            prev_high = prev.high
-            prev_low = prev.low
-            prev_close = prev.close
-
-            tr1 = high - low
-            tr2 = abs(high - prev_close)
-            tr3 = abs(low - prev_close)
-            true_range = max(tr1, tr2, tr3)
-
-            up_move = high - prev_high
-            down_move = prev_low - low
-
-            dm_plus = up_move if (up_move > 0 and up_move > down_move) else 0.0
-            dm_minus = down_move if (down_move > 0 and down_move > up_move) else 0.0
-
-            smoothed_tr = smoothed_tr - (smoothed_tr / length) + true_range
-            smoothed_dm_plus = smoothed_dm_plus - (smoothed_dm_plus / length) + dm_plus
-            smoothed_dm_minus = smoothed_dm_minus - (smoothed_dm_minus / length) + dm_minus
-
-            if smoothed_tr == 0:
-                di_plus = 0.0
-                di_minus = 0.0
-            else:
-                di_plus = (smoothed_dm_plus / smoothed_tr) * 100.0
-                di_minus = (smoothed_dm_minus / smoothed_tr) * 100.0
-
-            sum_di = di_plus + di_minus
-            if sum_di == 0:
-                dx = 0.0
-            else:
-                dx = (abs(di_plus - di_minus) / sum_di) * 100.0
-
-            adx_values.append(dx)
-            if len(adx_values) < length:
-                adx = None
-            else:
-                window = adx_values[-length:]
-                adx = sum(window) / float(length)
-
-            if adx is None:
-                adx_sma = None
-            else:
-                valid_adx_list = [r["adx"] for r in results if r["adx"] is not None]
-                valid_adx_list.append(adx)
-                if len(valid_adx_list) < avg_length:
-                    adx_sma = None
-                else:
-                    sma_window = valid_adx_list[-avg_length:]
-                    adx_sma = sum(sma_window) / float(avg_length)
-
-            result_row = {
-                "di_plus": di_plus,
-                "di_minus": di_minus,
-                "adx": adx,
-                "adx_sma": adx_sma,
+        # Only cache if we have meaningful data (at least 30 candles = half of first hour)
+        if len(candles) >= 30:
+            self._first_hour_candles_cache[cache_key] = {
+                'date': today,
+                'candles': candles.copy()
             }
-            results.append(result_row)
 
-            candle.di_plus = di_plus
-            candle.di_minus = di_minus
-            candle.adx = adx
-            candle.adx_sma = adx_sma
+    async def get_first_hour_bars(self, symbol: str) -> List[Candle]:
+        """
+        Fetch real-time 1-min bars for first hour.
+        Calculates: VWAP with bands, RVOL (using DB baselines)
+        No EMAs - not needed for 1-min.
 
-        return candles
+        During first hour: fetches real-time and caches when near end.
+        After first hour: returns cached candles if available.
 
+        Returns List[Candle].
+        """
+        # After first hour, return cached candles
+        if not self.is_first_hour():
+            cached = self.get_cached_first_hour_candles(symbol)
+            if cached:
+                return cached
+            return []
+
+        # Fetch RVOL baselines from DB (cached)
+        rvol_baselines = self.get_first_hour_rvol_baselines(symbol)
+
+        url = f"{BASE_URL}/stocks/bars"
+        today = datetime.now(self.pst_tz).date()
+        dt_pst = self.pst_tz.localize(datetime.combine(today, time(6, 30)))
+        dt_utc = dt_pst.astimezone(self.utc_tz)
+
+        params = {
+            'symbols': symbol,
+            'timeframe': '1Min',
+            'start': dt_utc.isoformat(),
+            'end': datetime.now(self.utc_tz).isoformat(),
+            'adjustment': 'raw',
+            'sort': 'asc'
+        }
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=self.headers, params=params) as response:
+                    if response.status != 200:
+                        print(f"Error fetching first hour bars for {symbol}: {response.status}")
+                        return []
+
+                    data = await response.json()
+                    candles: List[Candle] = []
+                    current_time_utc = datetime.now(self.utc_tz)
+
+                    if symbol not in data.get('bars', {}):
+                        return []
+
+                    # Accumulators
+                    cumulative_pv = 0.0
+                    cumulative_volume = 0
+                    vwap_data: List[Tuple[float, int]] = []
+
+                    for bar in data['bars'][symbol]:
+                        utc_time = datetime.fromisoformat(bar['t'].replace('Z', '+00:00'))
+                        # Normalize to pytz UTC for consistency
+                        utc_time = self._normalize_timestamp(utc_time)
+
+                        # Skip incomplete bars
+                        if (current_time_utc - utc_time).total_seconds() < 59.9:
+                            continue
+
+                        # Only first hour (slot 0-59)
+                        slot_idx = self._compute_first_hour_slot_index(utc_time)
+                        if slot_idx is None:
+                            continue
+
+                        volume = int(bar['v'])
+                        high = float(bar['h'])
+                        low = float(bar['l'])
+                        close = float(bar['c'])
+                        typical_price = (high + low + close) / 3
+
+                        # VWAP
+                        cumulative_pv += typical_price * volume
+                        cumulative_volume += volume
+                        vwap_data.append((typical_price, volume))
+                        vwap = round(cumulative_pv / cumulative_volume, 2) if cumulative_volume > 0 else 0.0
+
+                        # VWAP bands
+                        sum_sq_dev = sum((p - vwap) ** 2 * v for p, v in vwap_data)
+                        std_dev = (sum_sq_dev / cumulative_volume) ** 0.5 if cumulative_volume > 0 else 0.0
+
+                        # RVOL from baselines
+                        rvol_slot = None
+                        rvol_cum = None
+                        slot_baseline = None
+                        cum_baseline = None
+
+                        if rvol_baselines and slot_idx in rvol_baselines:
+                            baseline = rvol_baselines[slot_idx]
+                            slot_baseline = baseline.get('slot_baseline', 0)
+                            cum_baseline = baseline.get('cum_baseline', 0)
+
+                            if slot_baseline > 0:
+                                rvol_slot = round(volume / slot_baseline, 4)
+                            if cum_baseline > 0:
+                                rvol_cum = round(cumulative_volume / cum_baseline, 4)
+
+                        bar_dict = {
+                            'timestamp': utc_time,
+                            'open': float(bar['o']),
+                            'high': high,
+                            'low': low,
+                            'close': close,
+                            'volume': volume,
+                            'vwap': vwap,
+                            'vwap_upper': round(vwap + std_dev, 2),
+                            'vwap_lower': round(vwap - std_dev, 2),
+                            'slot_index': slot_idx,
+                            'cum_volume': cumulative_volume,
+                            'rvol_slot_20': rvol_slot,
+                            'rvol_slot_baseline_20': slot_baseline,
+                            'rvol_cum_20': rvol_cum,
+                            'rvol_cum_baseline_20': cum_baseline,
+                        }
+
+                        candles.append(self._first_hour_bar_to_candle(bar_dict))
+
+                    # Cache candles if we have enough data (near end of first hour)
+                    # This ensures cached data is available after first hour ends
+                    if len(candles) >= 45:  # 45+ minutes of first hour
+                        self._cache_first_hour_candles(symbol, candles)
+
+                    return candles
+
+        except Exception as e:
+            print(f"Exception fetching first hour bars for {symbol}: {e}")
+            return []
+
+
+# ---------------------------------------------------------------------------
+# ATR Indicator (standalone utility)
+# ---------------------------------------------------------------------------
 
 class ATRIndicator:
-    """Average True Range indicator"""
+    """Average True Range indicator for real-time calculation"""
 
     def __init__(self, period: int = 14):
         self.period = period
@@ -610,6 +981,10 @@ class ATRIndicator:
     def get_atr_values(self) -> List[float]:
         return self.atr_values.copy()
 
+
+# ---------------------------------------------------------------------------
+# SuperTrend Indicator
+# ---------------------------------------------------------------------------
 
 class SuperTrendIndicator:
     """SuperTrend indicator"""
