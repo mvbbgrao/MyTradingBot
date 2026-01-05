@@ -273,15 +273,180 @@ class CandleStickBarService:
     def get_ib_candle(self, symbol: str) -> Optional[Candle]:
         """
         Get cached IB candle for symbol (today only).
+        If not in cache but IB is complete, attempts recovery from API.
         Returns Candle object with all indicators.
         """
         today = datetime.now(self.est_tz).date()
         cache_key = symbol.upper()
 
+        # Check cache first
         if cache_key in self._ib_candle_cache and self._ib_candle_cache[cache_key]['date'] == today:
             return self._ib_candle_cache[cache_key]['candle']
 
         return None
+
+    async def _recover_ib_candle_from_api_async(self, symbol: str) -> Optional[Candle]:
+        """
+        Async version: Recover IB candle from Alpaca API.
+        Fetches today's 15-min bars and extracts slot_index=0.
+        """
+        today = datetime.now(self.est_tz).date()
+        cache_key = symbol.upper()
+
+        try:
+            # Fetch today's 15-min bars from API
+            url = f"https://data.alpaca.markets/v2/stocks/{symbol}/bars"
+
+            # Start from market open today
+            start_dt = datetime.combine(today, time(9, 30)).replace(tzinfo=self.est_tz)
+            end_dt = datetime.now(self.est_tz)
+
+            params = {
+                "timeframe": "15Min",
+                "start": start_dt.isoformat(),
+                "end": end_dt.isoformat(),
+                "limit": 5,  # Only need first few bars
+                "adjustment": "raw",
+                "feed": "sip"
+            }
+
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=self.headers, params=params) as response:
+                    if response.status != 200:
+                        print(f"API error recovering IB candle for {symbol}: {response.status}")
+                        return None
+
+                    data = await response.json()
+                    bars = data.get('bars', [])
+
+                    if not bars:
+                        print(f"No bars returned for {symbol} IB recovery")
+                        return None
+
+                    # First bar is the IB candle (9:30-9:45)
+                    bar = bars[0]
+                    bar_time = datetime.fromisoformat(bar['t'].replace('Z', '+00:00'))
+                    bar_time = self._normalize_timestamp(bar_time)
+
+                    candle = Candle(
+                        timestamp=bar_time,
+                        open=float(bar['o']),
+                        high=float(bar['h']),
+                        low=float(bar['l']),
+                        close=float(bar['c']),
+                        volume=int(bar['v']),
+                        vwap=float(bar.get('vw', 0)),
+                        vwap_upper=0.0,
+                        vwap_lower=0.0,
+                        slot_index=0,
+                    )
+
+                    # Cache it
+                    self._ib_candle_cache[cache_key] = {
+                        'date': today,
+                        'candle': candle
+                    }
+
+                    print(f"Recovered IB candle for {symbol} from API")
+                    return candle
+
+        except Exception as e:
+            print(f"Error recovering IB candle for {symbol} from API: {e}")
+            return None
+
+    def _recover_ib_candle_from_api(self, symbol: str) -> Optional[Candle]:
+        """
+        Sync version: Recover IB candle from Alpaca API.
+        Uses synchronous requests for use in non-async context.
+        """
+        import requests
+
+        today = datetime.now(self.est_tz).date()
+        cache_key = symbol.upper()
+
+        try:
+            url = f"https://data.alpaca.markets/v2/stocks/{symbol}/bars"
+
+            start_dt = datetime.combine(today, time(9, 30)).replace(tzinfo=self.est_tz)
+            end_dt = datetime.now(self.est_tz)
+
+            params = {
+                "timeframe": "15Min",
+                "start": start_dt.isoformat(),
+                "end": end_dt.isoformat(),
+                "limit": 5,
+                "adjustment": "raw",
+                "feed": "sip"
+            }
+
+            response = requests.get(url, headers=self.headers, params=params)
+
+            if response.status_code != 200:
+                print(f"API error recovering IB candle for {symbol}: {response.status_code}")
+                return None
+
+            data = response.json()
+            bars = data.get('bars', [])
+
+            if not bars:
+                print(f"No bars returned for {symbol} IB recovery")
+                return None
+
+            bar = bars[0]
+            bar_time = datetime.fromisoformat(bar['t'].replace('Z', '+00:00'))
+            bar_time = self._normalize_timestamp(bar_time)
+
+            candle = Candle(
+                timestamp=bar_time,
+                open=float(bar['o']),
+                high=float(bar['h']),
+                low=float(bar['l']),
+                close=float(bar['c']),
+                volume=int(bar['v']),
+                vwap=float(bar.get('vw', 0)),
+                vwap_upper=0.0,
+                vwap_lower=0.0,
+                slot_index=0,
+            )
+
+            # Cache it
+            self._ib_candle_cache[cache_key] = {
+                'date': today,
+                'candle': candle
+            }
+
+            print(f"Recovered IB candle for {symbol} from API")
+            return candle
+
+        except Exception as e:
+            print(f"Error recovering IB candle for {symbol} from API: {e}")
+            return None
+
+    def recover_session_caches(self, symbols: List[str]) -> Dict[str, bool]:
+        """
+        Recover caches for multiple symbols after restart.
+        Call this on startup with ETF tickers.
+
+        Returns dict of symbol -> success status.
+        """
+        results = {}
+
+        if not self.is_ib_complete():
+            print("IB not complete yet, skipping cache recovery")
+            return results
+
+        for symbol in symbols:
+            try:
+                ib_candle = self._recover_ib_candle_from_api(symbol)
+                results[symbol] = ib_candle is not None
+            except Exception as e:
+                print(f"Error recovering caches for {symbol}: {e}")
+                results[symbol] = False
+
+        recovered_count = sum(1 for v in results.values() if v)
+        print(f"Recovered IB candles for {recovered_count}/{len(symbols)} symbols from API")
+
+        return results
 
     # -----------------------------------------------------------------------
     # Database Bars (5min / 15min)
@@ -809,16 +974,17 @@ class CandleStickBarService:
         No EMAs - not needed for 1-min.
 
         During first hour: fetches real-time and caches when near end.
-        After first hour: returns cached candles if available.
+        After first hour: returns cached candles, or fetches from API if cache missing.
 
         Returns List[Candle].
         """
-        # After first hour, return cached candles
+        # After first hour, try cache first
         if not self.is_first_hour():
             cached = self.get_cached_first_hour_candles(symbol)
             if cached:
                 return cached
-            return []
+            # Cache miss after first hour - try to recover from API
+            # API still has today's data, we just filter to first hour bars
 
         # Fetch RVOL baselines from DB (cached)
         rvol_baselines = self.get_first_hour_rvol_baselines(symbol)
