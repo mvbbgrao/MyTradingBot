@@ -1,14 +1,18 @@
 {
-  "confidence": 70,
+  "confidence": 50,
   "entry_quality": 2,
-  "signal_strength": 2,
-  "stop_trade": false,
+  "signal_strength": 1,
+  "stop_trade": true,
   "risk_reward_ratio": 1.95,
   "max_position_size": 1000,
   "min_position_size": 180,
+  "position_upper_bound": 1300,
+  "position_lower_bound": 200,
   "risk_amount": 135,
-  "max_risk_amount": 200,
+  "max_risk_amount": 175,
   "adx_ignore_candles": 8,
   "ema39_vwap_bands_check": false,
-  "use_spy_correlation" : true
+  "use_spy_correlation" : true,
+   "use_spy_filter": false,
+    "use_sr_levels": false
 }

@@ -15,6 +15,8 @@ import json
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, date, time
 from typing import Dict, List, Optional, Any
+import logging
+import asyncio
 from enum import Enum
 from pathlib import Path
 import pytz
@@ -24,7 +26,7 @@ from services.candle_models import ZigZagSignalType, Candle
 from services.candlestick_bars_service import CandleStickBarService
 from services.order_execution_service import OrderExecutionService
 from data.position_respository import TradePositionRepository
-from config.settings import (LAST_TRADING_DAY, TRADE_CONFIG_FILE)
+from config.settings import (LAST_TRADING_DAY, TRADE_CONFIG_FILE, TRADERPOST_URL)
 from data.models import TradeSide, TradePosition, MarketRegimeState
 from trading.bar_analyzer_enhanced import VolumeConfirmation
 from trading.candle_enricher import CandleEnricher
@@ -36,6 +38,7 @@ from trading.ib_analyzer import IBAnalyzer, IBAnalysis
 from trading.market_cycle_regime import IntradayRegimeEngine, MarketCycleRegime
 from trading.market_structure_context import TradeDecision
 from trading.order_flow_models import TradeabilityConfig, OFSDecision
+from trading.profile_width import analyze_profile_width, ProfileWidth
 from trading.trader_gate_keeper import TradeGate
 from trading.pending_setup_tracker import PendingSetupTracker, TriggerResult
 
@@ -47,16 +50,17 @@ class TradeConfig:
     signal_strength: int
     stop_trade: bool
     risk_reward_ratio: float
-    max_position_size : int
+    max_position_size: int
     min_position_size: int
+    position_upper_bound: int
+    position_lower_bound: int
     risk_amount: int
     max_risk_amount: int
     adx_ignore_candles: int
     ema39_vwap_bands_check: bool
-    use_spy_correlation : bool
-    use_spy_filter : bool
-    use_sr_levels : bool
-
+    use_spy_correlation: bool
+    use_spy_filter: bool
+    use_sr_levels: bool
 
 
 class SymbolAgent:
@@ -64,7 +68,8 @@ class SymbolAgent:
     Per-symbol session state for the trading day.
     """
 
-    def __init__(self, symbol: str, session_date: date, order_execution_service: OrderExecutionService = None, candlestick_service: CandleStickBarService = None):
+    def __init__(self, symbol: str, session_date: date, order_execution_service: OrderExecutionService = None,
+                 candlestick_service: CandleStickBarService = None, position_repository:TradePositionRepository = None,  scan_report_repository: ScanReportRepository = None):
         self.symbol = symbol
         self.etf = None
         self.date = session_date
@@ -79,12 +84,11 @@ class SymbolAgent:
         self.bar_idx_5min = 0
         self.bar_idx_15min = 0
 
-        self.trade_config_file = Path(TRADE_CONFIG_FILE)
-        self.trade_config: Optional[TradeConfig] = None
+
         self.candlestick_service = candlestick_service
         self.order_execution_service = order_execution_service
-        self.position_repository = TradePositionRepository()  # Initialize the repository
-        self.scan_report_repository = ScanReportRepository()
+        self.position_repository = position_repository
+        self.scan_report_repository = scan_report_repository
         self._ib_analyzer = IBAnalyzer()
         self.ib_analysis: Optional[IBAnalysis] = None
         self.cd_tracker = CDTracker()
@@ -93,7 +97,7 @@ class SymbolAgent:
 
         # Add pending setup tracking
         self.pending_tracker = PendingSetupTracker(
-            max_bars_valid=5,  # Expire after 5 bars
+            max_bars_valid=5,
             max_pending=3,
             allow_opposing=False
         )
@@ -110,11 +114,17 @@ class SymbolAgent:
         self.record_scan = True
         # Trade state
         self.has_active_position: bool = False
-        self.scan_count : Optional[int] =0
+        self.scan_count: Optional[int] = 0
+        self._repo_initialized = False
+        self.logger = logging.getLogger(__name__)
 
-    def is_valid(self) -> bool:
-        """Check if session data is valid for today."""
-        return self.date == datetime.now(pytz.timezone('US/Eastern')).date()
+    async def initialize(self):
+        """Initialize the repository connections and recover caches if needed."""
+        if not self._repo_initialized:
+            self.order_execution_service = OrderExecutionService(webhook_url=TRADERPOST_URL)
+            self._repo_initialized = True
+            # self.logger.info("Symbol Agent repositories initialized")
+
 
     def get_or_create_analyzer(self, bar_timeframe_minutes: int, config: Dict = None):
         """
@@ -129,9 +139,10 @@ class SymbolAgent:
                     config=config
                 )
                 self._integrated_analyzer_15min.set_prior_day(
-                high=self.daily_stats.high, low=self.daily_stats.low, close=self.daily_stats.close, poc=self.daily_stats.poc,
-                vah=self.daily_stats.session_high, val=self.daily_stats.session_low
-            )
+                    high=self.daily_stats.high, low=self.daily_stats.low, close=self.daily_stats.close,
+                    poc=self.daily_stats.poc,
+                    vah=self.daily_stats.session_high, val=self.daily_stats.session_low
+                )
             return self._integrated_analyzer_15min
         if self._integrated_analyzer is None:
             from trading.market_structure_context import IntegratedAnalyzer
@@ -142,110 +153,271 @@ class SymbolAgent:
             self._integrated_analyzer.set_prior_day(
                 high=self.daily_stats.high, low=self.daily_stats.low, close=self.daily_stats.close,
                 poc=self.daily_stats.poc,
-                vah=self.daily_stats.session_high, val=self.daily_stats.session_low )
+                vah=self.daily_stats.session_high, val=self.daily_stats.session_low)
         return self._integrated_analyzer
 
     def get_cd_state(self) -> CDState:
         """Get the current state of the Cumulative Delta Tracker"""
         return self.cd_tracker.get_state()
-    def check_cd_gate(self) -> CDGateResult:
+
+    def check_cd_gate(self, setup_type) -> CDGateResult:
         """Check if the CD Gate conditions are met for the given candle"""
-        return self.trade_gate.check_cd_only(self.get_cd_state(), "long", 70)
+        return self.trade_gate.check_cd_only(self.get_cd_state(), "long", 70, setup_type)
 
-    async def process(self, etf_ofs_results: Dict[str, HybridAnalysisResult]) -> None:
-        # 1. find any active positions for this symbol
-        # 2. update has_active_position flag
-        # 3. self.bar_idx += 1  assuming every 5min call or calculate number of 5min candles and update the index
-        # 4. Get candles 1min, 5 min, and 15 min from candlestick service
-        # 5. Enrich Candles with CandleEnricher for CDTracker perspective
-        # 6. Update CDTracker with enriched candles
-        # 7. Analyze IB candle with IBAnalyzer and Update ib_analysis if none
-        # 8. if no position -> process bar with pending tracker
-        # 9. Check for entry conditions if no position
-        # 10 if signal found -> use order_execution_service to place order
-        report_bag = {
-            "ticker": self.symbol,
-            "timestamp": datetime.now().isoformat()
+    def _serialize_cd_state(self, cd_state: CDState) -> Dict[str, Any]:
+        """Serialize CDState to dictionary for report_bag"""
+        if cd_state is None:
+            return None
+        return cd_state.to_dict()
+
+    def _serialize_ib_analysis(self, ib_analysis: IBAnalysis) -> Dict[str, Any]:
+        """Serialize IBAnalysis to dictionary for report_bag"""
+        if ib_analysis is None:
+            return None
+
+        bias = getattr(ib_analysis, 'bias', None)
+        classification = getattr(ib_analysis, 'classification', None)
+
+        return {
+            "bias": bias.value if hasattr(bias, 'value') else str(bias) if bias else None,
+            "classification": classification.value if hasattr(classification, 'value') else str(
+                classification) if classification else None,
+            "ib_high": getattr(ib_analysis, 'ib_high', None),
+            "ib_low": getattr(ib_analysis, 'ib_low', None),
+            "ib_range": getattr(ib_analysis, 'ib_range', None),
+            "ib_range_pct": getattr(ib_analysis, 'ib_range_pct', None),
+            "extension_target_up": getattr(ib_analysis, 'extension_target_up', None),
+            "extension_target_down": getattr(ib_analysis, 'extension_target_down', None),
+            "quality_score": getattr(ib_analysis, 'quality_score', None),
         }
-        self.has_active_position = await self.position_repository.has_active_position(self.symbol)
 
-        candles_15min = await self.candlestick_service.get_combined_bars(self.symbol, self.daily_stats, "15min")
-        candles_5min = await self.candlestick_service.get_combined_bars(self.symbol, self.daily_stats, "5min")
+    def _serialize_ofs_decision(self, decision: OFSDecision) -> Dict[str, Any]:
+        """Serialize OFSDecision to dictionary for report_bag"""
+        if decision is None:
+            return None
+        return {
+            "direction": decision.direction,
+            "allow_trade": decision.allow_trade,
+            "flow_direction": decision.flow_direction,
+            "flow_energy": decision.flow_energy,
+            "exhaustion_score": decision.exhaustion_score,
+            "confidence": decision.confidence,
+            "reason": getattr(decision, 'reason', None),
+        }
+
+    def _serialize_trade_decision(self, decision: TradeDecision) -> Dict[str, Any]:
+        """Serialize TradeDecision to dictionary for report_bag"""
+        if decision is None:
+            return None
+        return {
+            "direction": getattr(decision, 'direction', None),
+            "entry_timing": getattr(decision, 'entry_timing', None),
+            "risk_reward": getattr(decision, 'risk_reward', None),
+            "setup_type": getattr(decision, 'setup_type', None),
+            "quality_score": getattr(decision, 'quality_score', None),
+            "volume_confirmation": decision.volume_analysis.confirmation.value if decision.volume_analysis else None,
+            "structure_type": getattr(decision, 'structure', None),
+        }
+
+    def _serialize_candle(self, candle: Candle) -> Dict[str, Any]:
+        """Serialize Candle to dictionary for report_bag"""
+        if candle is None:
+            return None
+        return {
+            "timestamp": candle.timestamp.isoformat() if candle.timestamp else None,
+            "open": candle.open,
+            "high": candle.high,
+            "low": candle.low,
+            "close": candle.close,
+            "volume": candle.volume,
+            "atr": getattr(candle, 'atr', None),
+            "ema39": getattr(candle, 'ema39', None),
+            "vwap": getattr(candle, 'vwap', None),
+            "delta": getattr(candle, 'delta', None),
+        }
+
+    async def process(self, trade_config:TradeConfig,  etf_ofs_results: Dict[str, HybridAnalysisResult]) -> None:
+        # Initialize comprehensive report_bag
+        report_bag = self._initialize_report_bag()
+        if not self._repo_initialized:
+            await self.initialize()
+        self.trade_config = trade_config
+        # ========== 1. Check active position ==========
+        self.has_active_position = await self.position_repository.has_active_position(self.symbol)
+        report_bag["session"]["has_active_position"] = self.has_active_position
+
+        # ========== 2. Get candles ==========
+        candles_15min, candles_5min,candles_1min = await asyncio.gather(
+            self.candlestick_service.get_combined_bars(self.symbol, self.daily_stats, "15min"),
+            self.candlestick_service.get_combined_bars(self.symbol, self.daily_stats, "5min"),
+            self.candlestick_service.get_first_hour_bars(self.symbol)
+        )
+        if not candles_5min or not candles_15min:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = "Insufficient candle data"
+            if self.record_scan:
+                await self._save_scan_report(report_bag)
+            return
+        candle_enricher = CandleEnricher()
+        candle_enricher.enrich_all_sessions(candles_5min, include_eth=False)
         current_5min_candle = candles_5min[-1]
+        today_5min_candles = [candle for candle in candles_5min if
+                              candle.timestamp.date() == current_5min_candle.timestamp.date()]
+        if len(today_5min_candles) % 3 == 0:
+            candle_enricher.enrich_all_sessions(candles_15min, include_eth=False)
         current_15min_candle = candles_15min[-1]
-        today_15min_candles = [candle for candle in candles_15min if candle.timestamp.date() == current_5min_candle.timestamp.date()]
-        today_5min_candles = [candle for candle in candles_5min if candle.timestamp.date() == current_5min_candle.timestamp.date()]
+        today_15min_candles = [candle for candle in candles_15min if
+                               candle.timestamp.date() == current_5min_candle.timestamp.date()]
+
 
         self.bar_idx_5min = len(today_5min_candles)
         self.bar_idx_15min = len(today_15min_candles)
 
-        candle_enricher = CandleEnricher()
-        candle_enricher.enrich_geometry(current_5min_candle)
-        candle_enricher.enrich_delta_calculations(current_5min_candle)
-        self.cd_tracker.update(current_5min_candle)
-        if len(today_5min_candles) % 3 == 0 :
-            candle_enricher.enrich_geometry(current_15min_candle)
-            candle_enricher.enrich_delta_calculations(current_15min_candle)
-            self.cd_tracker_15min.update(current_15min_candle)
+        report_bag["session"]["bar_idx_5min"] = self.bar_idx_5min
+        report_bag["session"]["bar_idx_15min"] = self.bar_idx_15min
+        report_bag["candles"]["current_5min"] = self._serialize_candle(current_5min_candle)
+        report_bag["candles"]["current_15min"] = self._serialize_candle(current_15min_candle)
+        report_bag["candles"]["today_5min_count"] = len(today_5min_candles)
+        report_bag["candles"]["today_15min_count"] = len(today_15min_candles)
 
+        # ========== 3. Enrich candles and update CD trackers ==========
+        if not self.cd_tracker.initialized :
+            for candle in today_5min_candles:
+                self.cd_tracker.update(candle)
+            self.cd_tracker.initialized = True
+        else:
+            self.cd_tracker.update(current_5min_candle)
+
+        report_bag["cd_state"]["5min"] = self._serialize_cd_state(self.cd_tracker.get_state())
+
+        if len(today_5min_candles) % 3 == 0:
+            if not self.cd_tracker_15min.initialized:
+                for candle in today_15min_candles:
+                    self.cd_tracker_15min.update(candle)
+                self.cd_tracker_15min.initialized = True
+            else:
+                self.cd_tracker_15min.update(current_15min_candle)
+            report_bag["cd_state"]["15min"] = self._serialize_cd_state(self.cd_tracker_15min.get_state())
+
+        # ========== 4. Early exit if position active ==========
         if self.has_active_position:
+            report_bag["outcome"]["action"] = "position_active"
+            report_bag["outcome"]["skip_reason"] = "Active position exists"
+            if self.record_scan:
+                await self._save_scan_report(report_bag)
             return
-        candles_1min = await self.candlestick_service.get_first_hour_bars(self.symbol)
+
+        # ========== 5. Get IB data ==========
+        # candles_1min = await self.candlestick_service.get_first_hour_bars(self.symbol)
         if self.ib_candle is None:
-            self.ib_candle = self.candlestick_service.get_ib_candle(self.symbol)
+            self.ib_candle = today_15min_candles[0] if len(today_15min_candles) > 0 else None
         if self.ib_analysis is None and self.ib_candle is not None:
             self.ib_analysis = self._ib_analyzer.analyze(self.ib_candle, candles_1min[:15], today_5min_candles[:3])
+        profile_result = analyze_profile_width(self.daily_stats)
+        if profile_result.width in (ProfileWidth.WIDE, ProfileWidth.VERY_WIDE) and self.ib_candle.close < self.daily_stats.poc:
+            return
 
-        # ========== NEW: Check pending setups first ==========
+        report_bag["candles"]["ib_candle"] = self._serialize_candle(self.ib_candle)
+        report_bag["ib_analysis"] = self._serialize_ib_analysis(self.ib_analysis)
+
+        # ========== 6. Check pending setups ==========
+        # report_bag["pending_setups"]["active_count"] = len(self.pending_tracker.pending_setups)
+
         triggers = self.pending_tracker.process_bar(
             current_bar=current_5min_candle,
             current_bar_idx=self.bar_idx_5min,
             atr=current_5min_candle.atr if current_5min_candle.atr else 0,
         )
 
+        report_bag["pending_setups"]["triggers_found"] = len(triggers) if triggers else 0
+
         if triggers:
             trigger = triggers[0]
             setup = trigger.setup
 
-            # Check if price ran too far past trigger
-            # slippage = abs(candle.close - setup.trigger_price) / setup.trigger_price
-            # RR Check here
+            report_bag["pending_setups"]["trigger_details"] = {
+                "setup_type": setup.setup_type,
+                "direction": setup.direction,
+                "trigger_price": setup.trigger_price,
+                "stop_price": setup.stop_price,
+                "target_price": setup.target_price,
+                "setup_quality": setup.setup_quality,
+                # "bars_since_setup": self.bar_idx_5min - setup.bar_idx,
+            }
+
+            # Check target validity
             target = setup.target_price
             if setup.target_price < current_5min_candle.close:
                 long_targets = setup.long_targets
-                # Sort the long_targets list
                 sorted_targets = sorted(long_targets)
-
-                # Find the first price above candle.close
                 target = next((price for price in sorted_targets if price > current_5min_candle.close), None) or target
 
-            if target <= current_5min_candle.close + 0.5 * current_5min_candle.atr:  # More than 0.5% slippage
-                # Price moved too far - invalidate and re-analyze
+            atr_threshold = 0.5 * current_5min_candle.atr if current_5min_candle.atr else 0
+            if target <= current_5min_candle.close + atr_threshold:
+                # Price moved too far - invalidate
                 self.pending_tracker.cancel_all()
-
+                report_bag["pending_setups"]["trigger_outcome"] = "invalidated_price_ran"
+                report_bag["outcome"]["action"] = "skipped"
+                report_bag["outcome"]["skip_reason"] = f"Price ran past trigger, target {target} <= close {current_5min_candle.close} + 0.5*ATR"
             else:
-                if self.check_cd_gate().passed:
-                    # Good trigger - use it
-                    await self._create_entry_from_trigger(trigger, current_5min_candle, target)
+                cd_gate_result = self.check_cd_gate(setup.setup_type)
+                report_bag["pending_setups"]["cd_gate_check"] = {
+                    "passed": cd_gate_result.passed,
+                    "reason": getattr(cd_gate_result, 'reason', None),
+                }
+
+                if cd_gate_result.passed and current_5min_candle.range_vs_atr < 2:
+                    report_bag["pending_setups"]["trigger_outcome"] = "executed"
+                    await self._create_entry_from_trigger(trigger, current_5min_candle, target, report_bag)
+                    if self.record_scan:
+                        await self._save_scan_report(report_bag)
                     return
                 else:
                     self.pending_tracker.cancel_all()
+                    report_bag["pending_setups"]["trigger_outcome"] = "cd_gate_failed"
+                    report_bag["outcome"]["action"] = "skipped"
+                    report_bag["outcome"]["skip_reason"] = f"CD gate failed: {getattr(cd_gate_result, 'reason', 'unknown')}"
 
-
+        # ========== 7. Check timeframe skip condition ==========
         if len(today_15min_candles) >= 6 and len(today_5min_candles) % 3 != 0:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = "Not on 15min boundary (post first hour)"
+            if self.record_scan:
+                await self._save_scan_report(report_bag)
             return
 
-        etf_ofs_result =  etf_ofs_results[self.etf]
+        # ========== 8. Get ETF OFS results ==========
+        etf_ofs_result = etf_ofs_results.get(self.etf)
+        if etf_ofs_result is None:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = f"No ETF OFS result for {self.etf}"
+            if self.record_scan:
+                await self._save_scan_report(report_bag)
+            return
         etf_ofa_decision: OFSDecision = etf_ofs_result.decision
         etf_ofs_score = etf_ofs_result.score
 
-        stk_ofs_result = self.get_ofs_result(self.symbol, candles_15min, candles_1min, candles_5min, self.ib_candle, self.prev_daily_stats, True)
+        report_bag["ofs"]["etf"]["decision"] = self._serialize_ofs_decision(etf_ofa_decision)
+        report_bag["ofs"]["etf"]["net_score"] = etf_ofs_score.net_score
+
+        # ========== 9. Get Stock OFS results ==========
+        stk_ofs_result = self.get_ofs_result(self.symbol, candles_15min, candles_1min, candles_5min, self.ib_candle,
+                                             self.prev_daily_stats, True)
         stk_ofa_decision: OFSDecision = stk_ofs_result.decision
         stk_ofs_score = stk_ofs_result.score
 
-        global_bias_filter = GlobalBiasFilter(flow_energy_min=20.0,  net_score_min=4.0, exhaustion_max=50.0, confidence_min=50.0, fade_exhaustion_min=60.0 )
+        report_bag["ofs"]["stock"]["decision"] = self._serialize_ofs_decision(stk_ofa_decision)
+        report_bag["ofs"]["stock"]["net_score"] = stk_ofs_score.net_score
 
-        # Example ETF signal (bullish but exhausted)
+        # ========== 10. Global bias filter ==========
+        global_bias_filter = GlobalBiasFilter(
+            flow_energy_min=20.0,
+            net_score_min=4.0,
+            exhaustion_max=50.0,
+            confidence_min=50.0,
+            fade_exhaustion_min=60.0
+        )
+
         etf_signal = {
             'flow_direction': etf_ofa_decision.flow_direction,
             'flow_energy': etf_ofa_decision.flow_energy,
@@ -253,52 +425,98 @@ class SymbolAgent:
             'exhaustion_score': etf_ofa_decision.exhaustion_score,
             'confidence': etf_ofa_decision.confidence,
         }
-        # Check ETF bias
         global_bias = global_bias_filter.check_etf_bias(etf_signal)
+
+        report_bag["global_bias"]["etf_signal"] = etf_signal
+        report_bag["global_bias"]["allow_long"] = global_bias.allow_long
+        report_bag["global_bias"]["allow_fade_short"] = global_bias.allow_fade_short
+        report_bag["global_bias"]["filter_reason"] = getattr(global_bias, 'reason', None)
+
+        # ========== 11. MSC Analysis ==========
         execute = False
-        reason = ""
         msc_decision: TradeDecision = None
+        msc_result = None
         ema39 = candles_15min[-1].ema39
         atr = candles_15min[-1].atr
 
         if len(today_15min_candles) >= 6:
+            report_bag["session"]["timeframe_used"] = "15min"
             msc_config_15min = {'allow_ib_trades': True, 'session_config': 'orb_15min', 'band_multiplier': 4.0}
+            report_bag["msc"]["config"] = msc_config_15min
+
             msc_analyzer_15min = self.get_or_create_analyzer(bar_timeframe_minutes=15, config=msc_config_15min)
-
             msc_result = msc_analyzer_15min.analyze(today_15min_candles, ema39, atr, self.daily_stats.atr)
-
             msc_decision = msc_result["trade_decision"]
-            trade_gate_result = self.trade_gate.should_execute_long(msc_decision, self.cd_tracker_15min.get_state(),
-                                                                    self.ib_analysis, candles_15min[-1].close,
-                                                                    self.ib_candle.open, True, 50)
+            adj_quality = msc_result.get("adjusted_quality")
+            trade_gate_result = self.trade_gate.should_execute_long(
+                msc_decision, self.cd_tracker_15min.get_state(),
+                self.ib_analysis, candles_15min[-1].close,
+                self.ib_candle.open, adj_quality > 70, 50
+            )
             execute = trade_gate_result.execute
 
+            report_bag["trade_gate"]["execute"] = execute
+            report_bag["trade_gate"]["reason"] = getattr(trade_gate_result, 'reason', None)
+            report_bag["trade_gate"]["cd_gate_passed"] = getattr(trade_gate_result, 'cd_passed', None)
         else:
+            report_bag["session"]["timeframe_used"] = "5min"
             msc_config_5min = {'allow_ib_trades': True, 'band_multiplier': 4.0}
+            report_bag["msc"]["config"] = msc_config_5min
+
             msc_analyzer_5min = self.get_or_create_analyzer(bar_timeframe_minutes=5, config=msc_config_5min)
-
-
             msc_result = msc_analyzer_5min.analyze(today_5min_candles, ema39, atr, self.daily_stats.atr)
-
             msc_decision = msc_result["trade_decision"]
-            trade_gate_result = self.trade_gate.should_execute_long(msc_decision, self.cd_tracker.get_state(),
-                                                                    self.ib_analysis, candles_5min[-1].close,
-                                                                    self.ib_candle.open, True, 50)
+            adj_quality = msc_result.get("adjusted_quality")
+            trade_gate_result = self.trade_gate.should_execute_long(
+                msc_decision, self.cd_tracker.get_state(),
+                self.ib_analysis, candles_5min[-1].close,
+                self.ib_candle.open, adj_quality > 70, 50
+            )
             execute = trade_gate_result.execute
+
+            report_bag["trade_gate"]["execute"] = execute
+            report_bag["trade_gate"]["reason"] = getattr(trade_gate_result, 'reason', None)
+            report_bag["trade_gate"]["cd_gate_passed"] = getattr(trade_gate_result, 'cd_passed', None)
+
+        # Populate MSC results
+        report_bag["msc"]["trade_decision"] = self._serialize_trade_decision(msc_decision)
+        report_bag["msc"]["setup"] = msc_result.get("setup")
+        report_bag["msc"]["direction"] = msc_result.get("direction")
+        report_bag["msc"]["trigger_price"] = msc_result.get("trigger_price")
+        report_bag["msc"]["stop_price"] = msc_result.get("stop_price")
+        report_bag["msc"]["target_price"] = msc_result.get("target_price")
+        report_bag["msc"]["long_targets"] = msc_result.get("long_targets")
+        report_bag["msc"]["adjusted_signal"] = msc_result.get("adjusted_signal")
+        report_bag["msc"]["adjusted_quality"] = msc_result.get("adjusted_quality")
+
         self.scan_count += 1
+        report_bag["scan_count"] = self.scan_count
 
-        if  (global_bias.allow_long or global_bias.allow_fade_short) and  stk_ofa_decision.direction == "long" and stk_ofa_decision.allow_trade:  # and GENERATE_TEST_SIGNALS.
+        # ========== 12. Trade decision logic ==========
+        bias_allows = global_bias.allow_long or global_bias.allow_fade_short
+        stock_allows = stk_ofa_decision.direction == "long" and stk_ofa_decision.allow_trade
 
+        if not bias_allows:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = f"Global bias filter blocked: allow_long={global_bias.allow_long}, allow_fade_short={global_bias.allow_fade_short}"
+        elif not stock_allows:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = f"Stock OFS blocked: direction={stk_ofa_decision.direction}, allow_trade={stk_ofa_decision.allow_trade}"
+        elif bias_allows and stock_allows:
             if execute:
+                # Calculate trade parameters
                 greater_risk_reward = msc_decision.risk_reward
                 target = msc_result["target_price"]
                 stop_loss = round(msc_result["stop_price"], 2)
                 entry = msc_result["trigger_price"]
+
                 if stop_loss > entry:
                     entry = candles_15min[-1].close if len(today_15min_candles) >= 6 else candles_5min[-1].close
 
                 atr_pos = candles_15min[-1].atr if len(today_15min_candles) >= 6 else candles_5min[-1].atr
 
+                # Check for strong volume confirmation and barrier analysis
+                barrier_adjusted = False
                 if msc_decision.volume_analysis.confirmation == VolumeConfirmation.STRONG_CONFIRM and msc_decision.entry_timing == "now":
                     structure = msc_result["structure"]
                     nearest = structure.barrier_analysis.get_nearest_resistance_above(entry, min_distance=atr * 1.5)
@@ -308,34 +526,185 @@ class SymbolAgent:
                         target = nearest.price
                         if risk > 0:
                             greater_risk_reward = round(reward / risk, 2)
+                            barrier_adjusted = True
 
+                report_bag["position"]["entry_price"] = entry
+                report_bag["position"]["stop_loss"] = stop_loss
+                report_bag["position"]["target_price"] = target
+                report_bag["position"]["risk_reward"] = greater_risk_reward
+                report_bag["position"]["barrier_adjusted"] = barrier_adjusted
 
-                if entry > 0.0 and stop_loss > 0.0 and target > 0.0 and entry != stop_loss and greater_risk_reward >= self.trade_config.risk_reward_ratio:
+                # Validate trade parameters
+                valid_prices = entry > 0.0 and stop_loss > 0.0 and target > 0.0 and entry != stop_loss
+                meets_rr = greater_risk_reward >= self.trade_config.risk_reward_ratio
+
+                if not valid_prices:
+                    report_bag["outcome"]["action"] = "skipped"
+                    report_bag["outcome"]["skip_reason"] = f"Invalid prices: entry={entry}, stop={stop_loss}, target={target}"
+                elif not meets_rr:
+                    report_bag["outcome"]["action"] = "skipped"
+                    report_bag["outcome"]["skip_reason"] = f"RR {greater_risk_reward} < min {self.trade_config.risk_reward_ratio}"
+                else:
+                    # Calculate position size
                     position_size = self.trade_config.risk_amount / (entry - stop_loss)
-                    if position_size > 1000 and entry - stop_loss <= atr_pos and greater_risk_reward > 2:
+                    report_bag["position"]["risk_per_share"] = entry - stop_loss
+                    report_bag["position"]["initial_position_size"] = position_size
+
+                    # Adjust stop if position too large
+                    if position_size > self.trade_config.max_position_size and entry - stop_loss <= atr_pos and greater_risk_reward > 2:
                         stop_loss = stop_loss - round(atr_pos, 2)
                         position_size = self.trade_config.risk_amount / (entry - stop_loss)
-                    target_price = target
-                    if 200 <= position_size < 1300:
-                         await self.create_entry(trigger_price=entry, quantity=position_size, stop_loss=stop_loss, target_price=target_price, atr=atr, report_bag=report_bag )
+                        report_bag["position"]["stop_adjusted"] = True
+                        report_bag["position"]["adjusted_stop_loss"] = stop_loss
+
+                    # Final size validation
+                    if self.trade_config.position_lower_bound <= position_size < self.trade_config.position_upper_bound:
+                        report_bag["position"]["position_size"] = position_size
+                        await self.create_entry(
+                            trigger_price=entry,
+                            quantity=position_size,
+                            stop_loss=stop_loss,
+                            target_price=target,
+                            atr=atr,
+                            report_bag=report_bag
+                        )
+                        report_bag["outcome"]["action"] = "trade_taken"
+                    else:
+                        report_bag["outcome"]["action"] = "skipped"
+                        report_bag["outcome"]["skip_reason"] = f"Position size {position_size} outside valid range [{self.trade_config.position_lower_bound}, {self.trade_config.position_upper_bound})"
             else:
+                # Check for wait signal to register as pending
                 if msc_result and self._is_wait_signal(msc_result):
                     self._register_pending_setup(msc_result, current_5min_candle)
+                    report_bag["outcome"]["action"] = "pending_registered"
+                    report_bag["outcome"]["skip_reason"] = "Wait signal - registered as pending setup"
+                else:
+                    report_bag["outcome"]["action"] = "skipped"
+                    report_bag["outcome"]["skip_reason"] = f"Trade gate blocked execution: {getattr(trade_gate_result, 'reason', 'unknown')}"
+
+        # ========== 13. Save scan report ==========
         if self.record_scan:
-            # Save scan report to database
-            try:
-                await self.scan_report_repository.add_scan_report(self.symbol, report_bag)
-                # self.logger.debug(f"Scan report saved for {ticker}")
-            except Exception as e:
-                # self.logger.error(f"Failed to save scan report for {ticker}: {e}", exc_info=True)
-                pass
-    def _is_wait_signal(self, result_dict:Dict[str, Any]) -> bool:
+            await self._save_scan_report(report_bag)
+
+    def _initialize_report_bag(self) -> dict[
+        str | Any, str | int | None | dict[str, str | None] | dict[str, None] | Any]:
+        report_bag = {
+            "ticker": self.symbol,
+            "etf": self.etf,
+            "timestamp": datetime.now().isoformat(),
+            "scan_count": self.scan_count,
+
+            # Session state
+            "session": {
+                "date": str(self.date),
+                "bar_idx_5min": None,
+                "bar_idx_15min": None,
+                "timeframe_used": None,
+                "has_active_position": None,
+            },
+
+            # Candle data
+            "candles": {
+                "current_5min": None,
+                "current_15min": None,
+                "ib_candle": None,
+                "today_5min_count": None,
+                "today_15min_count": None,
+            },
+
+            # CD Tracker state
+            "cd_state": {
+                "5min": None,
+                "15min": None,
+            },
+
+            # IB Analysis
+            "ib_analysis": None,
+
+            # Pending setup tracking
+            "pending_setups": {
+                "active_count": None,
+                "triggers_found": None,
+                "trigger_details": None,
+                "trigger_outcome": None,
+                "cd_gate_check": None,
+            },
+
+            # Global bias filter
+            "global_bias": {
+                "etf_signal": None,
+                "allow_long": None,
+                "allow_fade_short": None,
+                "filter_reason": None,
+            },
+
+            # OFS Results
+            "ofs": {
+                "etf": {
+                    "decision": None,
+                    "net_score": None,
+                },
+                "stock": {
+                    "decision": None,
+                    "net_score": None,
+                },
+            },
+
+            # MSC Analysis
+            "msc": {
+                "config": None,
+                "trade_decision": None,
+                "setup": None,
+                "direction": None,
+                "trigger_price": None,
+                "stop_price": None,
+                "target_price": None,
+                "long_targets": None,
+                "adjusted_signal": None,
+                "adjusted_quality": None,
+                "structure_type": None,
+            },
+
+            # Trade gate
+            "trade_gate": {
+                "execute": None,
+                "reason": None,
+                "cd_gate_passed": None,
+            },
+
+            # Final outcome
+            "outcome": {
+                "action": None,  # "trade_taken", "pending_registered", "skipped", "position_active"
+                "skip_reason": None,
+                "trade_details": None,
+            },
+
+            # Position sizing (if trade taken)
+            "position": {
+                "entry_price": None,
+                "stop_loss": None,
+                "target_price": None,
+                "position_size": None,
+                "risk_reward": None,
+                "risk_per_share": None,
+            },
+        }
+        return report_bag
+
+    async def _save_scan_report(self, report_bag: Dict[str, Any]) -> None:
+        """Save scan report to database"""
+        try:
+            await self.scan_report_repository.add_scan_report(self.symbol, report_bag)
+        except Exception as e:
+            self.logger.warning(f"Failed to save scan report for {self.symbol}: {e}")
+
+
+    def _is_wait_signal(self, result_dict: Dict[str, Any]) -> bool:
         """Check if signal is a wait (pending) setup"""
-        # Adapt based on your EntrySignal structure
         signal_type = result_dict["adjusted_signal"] or ''
         return 'wait' in signal_type.lower()
 
-    def _register_pending_setup(self, result_dict:Dict[str, Any], candle: Candle) -> None:
+    def _register_pending_setup(self, result_dict: Dict[str, Any], candle: Candle) -> None:
         """Register a wait signal as pending setup"""
         direction = result_dict["direction"]
         if direction != "long":
@@ -344,7 +713,6 @@ class SymbolAgent:
             setup_type=result_dict["setup"],
             direction=direction,
             trigger_price=result_dict["trigger_price"],
-
             stop_price=round(result_dict["stop_price"], 2),
             target_price=result_dict["target_price"],
             long_targets=result_dict["long_targets"],
@@ -353,22 +721,45 @@ class SymbolAgent:
             reason=''
         )
 
-    async def _create_entry_from_trigger(self, trigger: TriggerResult, candle: Candle, target_price: float) -> None:
+    async def _create_entry_from_trigger(self, trigger: TriggerResult, candle: Candle, target_price: float,
+                                         report_bag: Dict[str, Any]) -> None:
         """Convert triggered pending setup to entry signal"""
         risk_per_share = candle.close - trigger.setup.stop_price
         if risk_per_share <= 0:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = f"Invalid risk per share: {risk_per_share}"
             return
+
         position_size = self.trade_config.risk_amount / risk_per_share
+        if not (self.trade_config.position_lower_bound <= position_size < self.trade_config.position_upper_bound):
+            self.pending_tracker.cancel_all()
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = f"Position size {position_size} outside valid range [{self.trade_config.position_lower_bound}, {self.trade_config.position_upper_bound})"
+            return
+
+
+        report_bag["outcome"]["action"] = "trade_taken"
+        report_bag["outcome"]["trade_details"] = {
+            "source": "pending_trigger",
+            "setup_type": trigger.setup.setup_type,
+        }
+        report_bag["position"]["entry_price"] = trigger.setup.trigger_price
+        report_bag["position"]["stop_loss"] = trigger.setup.stop_price
+        report_bag["position"]["target_price"] = target_price
+        report_bag["position"]["position_size"] = position_size
+        report_bag["position"]["risk_per_share"] = risk_per_share
+
         await self.create_entry(
-            trigger_price=trigger.setup.trigger_price,
+            trigger_price=candle.close,
             quantity=position_size,
             stop_loss=trigger.setup.stop_price,
             target_price=target_price,
             atr=candle.atr if candle.atr else 0,
-            report_bag={
-                "triggered_from_pending": True})
+            report_bag=report_bag
+        )
 
-    async def create_entry(self, trigger_price:float, quantity:float, stop_loss:float, target_price: float, atr:float, report_bag : Dict[str, Any] = None) -> None:
+    async def create_entry(self, trigger_price: float, quantity: float, stop_loss: float, target_price: float,
+                           atr: float, report_bag: Dict[str, Any] = None) -> None:
 
         initial_stop_loss = stop_loss
         take_profit = target_price
@@ -378,6 +769,11 @@ class SymbolAgent:
         if final_size > self.trade_config.max_position_size:
             final_size = self.trade_config.max_position_size
 
+        # Update report_bag with final position details
+        if report_bag:
+            report_bag["position"]["final_size"] = final_size
+            report_bag["position"]["size_rounded"] = position_size_rounded
+
         # Execute buy order
         order_result = await self.order_execution_service.buy(
             symbol=self.symbol,
@@ -386,6 +782,15 @@ class SymbolAgent:
             stop_price=initial_stop_loss,
             take_profit=take_profit
         )
+
+        # Update report_bag with order result
+        if report_bag:
+            report_bag["outcome"]["order_result"] = {
+                "success": order_result.get('success'),
+                "order_id": order_result.get('order_id'),
+                "message": order_result.get('message'),
+            }
+
         # Check if order was successful and save position to database
         if order_result.get('success'):
             order_id = order_result.get('order_id')
@@ -393,7 +798,7 @@ class SymbolAgent:
                 try:
                     # Create position data
                     position = TradePosition(
-                        id=None,  # Will be set by database
+                        id=None,
                         symbol=self.symbol,
                         entry_price=trigger_price,
                         quantity=quantity,
@@ -411,21 +816,10 @@ class SymbolAgent:
 
                     # Save to database using position repository
                     await self.position_repository.add_position(position)
-                    # self.logger.info(f"Position saved to database for {ticker} with order_id: {order_id}")
 
                 except Exception as db_error:
-                    # self.logger.error(f"Failed to save position for {ticker} to database: {db_error}",
-                    #                   exc_info=True)
-                    pass
-            else:
-                # self.logger.warning(f"Order successful for {ticker} but no order_id returned")
-                pass
-        else:
-            pass
-            # self.logger.warning(
-            #     f"Buy order failed for {ticker}: {order_result.get('message', 'Unknown error')}")
-
-
+                    if report_bag:
+                        report_bag["outcome"]["db_error"] = str(db_error)
 
     def get_ofs_result(self, ticker: str, candles_15min, candles_1min: list[Candle], candles_5min, ib_candle,
                        prev_list_of_daily_stats: list[DailyStats],
@@ -454,7 +848,6 @@ class SymbolAgent:
                 candles_15min=candles_15min,
                 current_time=datetime.now(pytz.timezone('US/Pacific')),
                 symbol=ticker,
-                # Optional: pass pre-calculated IB levels
                 ib_high=ib_candle.high,
                 ib_low=ib_candle.low,
             ),
@@ -479,7 +872,6 @@ class TradingSessionManager:
         self._sessions: Dict[str, SymbolAgent] = {}
         self._today: Optional[date] = None
         self.est_tz = pytz.timezone('US/Eastern')
-
 
     # -----------------------------------------------------------------------
     # Session Management
@@ -506,7 +898,8 @@ class TradingSessionManager:
 
         return self._sessions[symbol]
 
-    def spin_agent(self, symbol: str, order_execution_service: OrderExecutionService = None, candlestick_service: CandleStickBarService = None) -> SymbolAgent:
+    def spin_agent(self, symbol: str, order_execution_service: OrderExecutionService = None,
+                   candlestick_service: CandleStickBarService = None, position_repository:TradePositionRepository = None,  scan_report_repository: ScanReportRepository = None ) -> SymbolAgent:
         """
         Create a new session for symbol.
 
@@ -515,15 +908,13 @@ class TradingSessionManager:
         self._check_daily_reset()
 
         symbol = symbol.upper()
-        session = SymbolAgent(symbol, self._today, order_execution_service, candlestick_service)
+        session = SymbolAgent(symbol, self._today, order_execution_service, candlestick_service,position_repository,  scan_report_repository)
         self._sessions[symbol] = session
         return session
 
     def update_agent(
             self,
             symbol: str,
-            ib_candle: Optional[Candle] = None,
-            first_hour_candles: Optional[List[Candle]] = None,
             daily_stats: Optional[DailyStats] = None,
             prev_daily_stats: Optional[List[DailyStats]] = None,
     ) -> SymbolAgent:
@@ -535,12 +926,9 @@ class TradingSessionManager:
         session = self.get_agent(symbol)
         if session is None:
             return None
-        if ib_candle is not None:
-            session.ib_candle = ib_candle
-        if first_hour_candles is not None:
-            session.first_hour_candles = first_hour_candles
         if daily_stats is not None:
             session.daily_stats = daily_stats
+            session.etf = getattr(daily_stats, 'etf', None) or "SPY"
         if prev_daily_stats is not None:
             session.prev_daily_stats = prev_daily_stats
 
@@ -557,5 +945,3 @@ class TradingSessionManager:
         """Get all active sessions."""
         self._check_daily_reset()
         return self._sessions.copy()
-
-

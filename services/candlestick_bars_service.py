@@ -172,6 +172,7 @@ class CandleStickBarService:
     def get_rvol_baselines(self, symbol: str, timeframe: str = "15min") -> Dict[int, Dict[str, float]]:
         """
         Fetch RVOL baselines per slot from DB for 5min/15min bars.
+        Includes pct_of_day_typical for intraday RVOL projection.
         """
         table_name = f"candles_{timeframe}"
         baselines: Dict[int, Dict[str, float]] = {}
@@ -184,7 +185,9 @@ class CandleStickBarService:
                 SELECT DISTINCT ON (slot_index)
                     slot_index,
                     rvol_slot_baseline_20,
-                    rvol_cum_baseline_20
+                    rvol_cum_baseline_20,
+                    pct_of_day_typical,
+                    avg_daily_volume_20
                 FROM {table_name}
                 WHERE symbol = %s 
                     AND slot_index IS NOT NULL
@@ -199,6 +202,8 @@ class CandleStickBarService:
                 baselines[slot_idx] = {
                     'slot_baseline': float(row[1]) if row[1] else 0.0,
                     'cum_baseline': float(row[2]) if row[2] else 0.0,
+                    'pct_of_day_typical': float(row[3]) if row[3] else 0.0,
+                    'avg_daily_volume_20': float(row[4]) if row[4] else 0.0,
                 }
 
             cursor.close()
@@ -735,32 +740,37 @@ class CandleStickBarService:
                             baseline = rvol_baselines[slot_idx]
                             slot_baseline = baseline.get('slot_baseline', 0)
                             cum_baseline = baseline.get('cum_baseline', 0)
+                            pct_of_day = baseline.get('pct_of_day_typical', 0)
+                            baseline_avg_daily_vol = baseline.get('avg_daily_volume_20', 0)
 
                             bar['rvol_slot_20'] = round(bar['volume'] / slot_baseline, 4) if slot_baseline > 0 else None
                             bar['rvol_slot_baseline_20'] = slot_baseline
                             bar['rvol_cum_20'] = round(cumulative_volume / cum_baseline, 4) if cum_baseline > 0 else None
                             bar['rvol_cum_baseline_20'] = cum_baseline
 
-                            if avg_daily_volume > 0:
-                                bar['intraday_rvol_20'] = round(cumulative_volume / avg_daily_volume, 4)
-                                bar['pct_of_day_typical'] = round(cumulative_volume / avg_daily_volume, 4)
+                            # pct_of_day_typical comes from baseline (historical median % of daily volume at this slot)
+                            bar['pct_of_day_typical'] = pct_of_day if pct_of_day > 0 else None
+
+                            # Use baseline avg_daily_volume if available, else use passed-in value
+                            effective_avg_daily_vol = baseline_avg_daily_vol if baseline_avg_daily_vol > 0 else avg_daily_volume
+                            bar['avg_daily_volume_20'] = effective_avg_daily_vol if effective_avg_daily_vol > 0 else None
+
+                            # intraday_rvol_20: project cumulative to EOD, then compare to avg daily volume
+                            # projected_eod = cum_volume / pct_of_day_typical
+                            # intraday_rvol = projected_eod / avg_daily_volume
+                            if pct_of_day > 0 and effective_avg_daily_vol > 0:
+                                projected_eod = cumulative_volume / pct_of_day
+                                bar['intraday_rvol_20'] = round(projected_eod / effective_avg_daily_vol, 4)
                             else:
                                 bar['intraday_rvol_20'] = None
-                                bar['pct_of_day_typical'] = None
-                            bar['avg_daily_volume_20'] = avg_daily_volume if avg_daily_volume > 0 else None
                         else:
                             bar['rvol_slot_20'] = None
                             bar['rvol_slot_baseline_20'] = None
                             bar['rvol_cum_20'] = None
                             bar['rvol_cum_baseline_20'] = None
-                            if avg_daily_volume > 0:
-                                bar['intraday_rvol_20'] = round(cumulative_volume / avg_daily_volume, 4)
-                                bar['pct_of_day_typical'] = round(cumulative_volume / avg_daily_volume, 4)
-                                bar['avg_daily_volume_20'] = avg_daily_volume
-                            else:
-                                bar['intraday_rvol_20'] = None
-                                bar['pct_of_day_typical'] = None
-                                bar['avg_daily_volume_20'] = None
+                            bar['pct_of_day_typical'] = None
+                            bar['intraday_rvol_20'] = None
+                            bar['avg_daily_volume_20'] = avg_daily_volume if avg_daily_volume > 0 else None
 
                         bars.append(bar)
 

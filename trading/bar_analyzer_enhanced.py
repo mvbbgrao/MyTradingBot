@@ -17,7 +17,7 @@ Optimized for Candle dataclass with pre-calculated fields:
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple, TYPE_CHECKING, Any
 
-from database.models import Candle, FlowState  # Adjust import path as needed
+from services.candle_models import Candle, FlowState  # Adjust import path as needed
 
 from enum import Enum
 
@@ -812,8 +812,6 @@ class BarAnalysisResult:
             d["vol_z"] = round(self.volume_analysis.vol_z, 2)
             d["delta_direction"] = self.volume_analysis.delta_direction
             d["delta_aligned"] = self.volume_analysis.delta_aligned
-            d["flow_direction"] = self.volume_analysis.flow_direction
-            d["flow_energy"] = round(self.volume_analysis.flow_energy, 1)
         else:
             d["vol_confirmation"] = None
 

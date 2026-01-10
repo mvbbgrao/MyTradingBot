@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import List, Dict, Optional, Tuple, Any
 from dataclasses import dataclass
 
-from database.models import Candle, ZigZagSignalType
+from services.candle_models import Candle, ZigZagSignalType
 from trading.order_flow_models import (
     OFConfig, CandlestickContext, CandlePattern, PatternType,
     OrderFlowDirection, BaseFlowAnalysisResult

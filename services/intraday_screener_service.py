@@ -57,7 +57,7 @@ class IntraDayScreenerService:
         
         # Session for HTTP requests
         self.session = None
-        
+        self._last_run_slot: tuple[int, int] | None = None  # (hour, quarter)
         # Tracking
         self.last_download_time = None
         self.download_count = 0
@@ -97,22 +97,13 @@ class IntraDayScreenerService:
             "columns": [
                 "name", "description", "logoid", "exchange", "type",
                 "close", "open", "high", "low", "volume",
-                "change", "change_abs", "gap",
-                "average_volume_10d_calc", "relative_volume_10d_calc",
-                "VWAP", "ATR", "ADR", "Volatility.D",
-                "RSI", "Mom", "AO", "CCI20",
-                "Stoch.K", "Stoch.D",
-                "MACD.macd", "MACD.signal",
-                "EMA20|15", "EMA40|15", "SMA20|15",
-                "beta_1_year", "market_cap_basic"
+                "change"
             ],
             "filter": [
                 {"left": "close", "operation": "in_range", "right": [8, 80]},
                 {"left": "average_volume_10d_calc", "operation": "greater", "right": 2000000},
-                {"left": "ADR", "operation": "egreater", "right": 0.8},
-                {"left": "EMA50", "operation": "less", "right": "close"},
-                {"left": "RSI9", "operation": "less", "right": 80},
-                {"left": "EMA20", "operation": "eless", "right": "close"}
+                {"left": "ADR", "operation": "egreater", "right": 0.95},
+                {"left": "EMA50|15", "operation": "less", "right": "close|15"}
             ],
             "filter2": {
                 "operator": "and",
@@ -771,6 +762,36 @@ class IntraDayScreenerService:
         else:
             # Not the right minute or already ran this hour
             return
+
+    async def check_and_run_quarter_hour(
+            self,
+            start_hour: int = 6,
+            end_hour: int = 12
+    ):
+        """
+        Checks current time; if it's a 15-minute boundary (HH:00, HH:15, HH:30, HH:45)
+        between start_hour and end_hour and hasn't run for that slot yet, runs the task.
+        Otherwise, returns immediately.
+        """
+        now = datetime.now(self.pst)
+
+        # Check if within allowed window
+        if not (start_hour <= now.hour <= end_hour):
+            return
+
+        # Check if it's a 15-minute boundary (± 1 minute grace)
+        quarter = now.minute // 15  # 0, 1, 2, or 3
+        is_quarter_boundary = now.minute % 15 <= 1  # :00/:01, :15/:16, :30/:31, :45/:46
+
+        if not is_quarter_boundary:
+            return
+
+        # Create a unique slot identifier for this 15-min window
+        current_slot = (now.hour, quarter)
+
+        if self._last_run_slot != current_slot:
+            self._last_run_slot = current_slot
+            await self.download_and_update()
 
     def get_status(self) -> Dict:
         """Get service status"""

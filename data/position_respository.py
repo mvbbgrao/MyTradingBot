@@ -7,7 +7,7 @@ from typing import List, Optional, Dict, Any
 
 import numpy as np
 
-from data.models import TradePosition, TradeDirection, ExitReason
+from data.models import TradePosition, TradeSide, ExitReason
 from config.settings import (
     DB_CONNECTION_STR
 )
@@ -73,8 +73,8 @@ class TradePositionRepository:
         try:
             self._pool = await asyncpg.create_pool(
                 self.connection_string,
-                min_size=5,
-                max_size=20,
+                min_size=20,
+                max_size=50,
                 command_timeout=30
             )
             await self._setup_database()
@@ -90,24 +90,21 @@ class TradePositionRepository:
 
     @asynccontextmanager
     async def _get_connection(self):
-        """
-        Context manager for database connections with automatic cleanup.
-
-        Yields:
-            asyncpg.Connection: Database connection
-
-        Raises:
-            DatabaseConnectionError: If connection fails
-        """
         if not self._pool:
             raise DatabaseConnectionError("Repository not initialized. Call initialize() first.")
+
+        # Add this diagnostic
+        if self._pool._closed:
+            self.logger.error("Pool is closed!")
+            raise DatabaseConnectionError("Connection pool has been closed")
 
         conn = None
         try:
             conn = await self._pool.acquire()
             yield conn
         except Exception as e:
-            self.logger.error(f"Database connection error: {e}")
+            # Log the exception TYPE to see what's actually failing
+            self.logger.error(f"Database connection error: {type(e).__name__}: {repr(e)}")
             raise DatabaseConnectionError(f"Failed to get database connection: {e}") from e
         finally:
             if conn:
@@ -252,7 +249,7 @@ class TradePositionRepository:
             symbol=row['symbol'],
             entry_price=float(row['entry_price']),
             quantity=row['quantity'],
-            direction=TradeDirection(row['direction']),
+            direction=TradeSide(row['direction']),
             entry_time=row['entry_time'],
             request_id=row['request_id'],
             stop_loss=float(row['stop_loss']) if row['stop_loss'] else None,

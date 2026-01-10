@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple, Any
 from enum import Enum
-from database.models import ZigZagSignalType, MMR
+from services.candle_models import ZigZagSignalType, MMR
 
 
 # ===================== Enums & DTOs =====================

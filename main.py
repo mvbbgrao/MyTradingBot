@@ -27,7 +27,7 @@ from services.trade_monitor import TradeMonitor
 from services.scanner_service import ScannerService
 from services.order_execution_service import OrderExecutionService
 from services.candlestick_bars_service import CandleStickBarService
-from data.models import TradeDirection, ExitReason
+from data.models import TradeSide, ExitReason
 from data.position_respository import TradePositionRepository
 
 from config.settings import (
@@ -400,7 +400,7 @@ class TradingConsoleApplication:
 
     def _calculate_pnl(self, position, current_price: float) -> float:
         """Calculate P&L for a position."""
-        if position.direction == TradeDirection.LONG:
+        if position.direction == TradeSide.LONG:
             return (current_price - position.entry_price) * position.quantity
         else:
             return (position.entry_price - current_price) * position.quantity

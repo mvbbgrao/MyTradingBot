@@ -359,14 +359,14 @@ class DailyStatsService:
             rsi=float(row[14]) if row[14] is not None else None,
             momentum=float(row[15]) if row[15] is not None else None,
             # EMAs
-            ema_8=float(row[16]) if row[16] is not None else None,
-            ema_20=float(row[17]) if row[17] is not None else None,
-            ema_39=float(row[18]) if row[18] is not None else None,
-            ema_50=float(row[19]) if row[19] is not None else None,
-            ema_39_of_15min=float(row[20]) if row[20] is not None else None,
+            ema8=float(row[16]) if row[16] is not None else None,
+            ema20=float(row[17]) if row[17] is not None else None,
+            ema39=float(row[18]) if row[18] is not None else None,
+            ema50=float(row[19]) if row[19] is not None else None,
+            ema39_of_15min=float(row[20]) if row[20] is not None else None,
             # EMA slopes
-            ema_39_slope=float(row[21]) if row[21] is not None else None,
-            ema_50_slope=float(row[22]) if row[22] is not None else None,
+            ema39_slope=float(row[21]) if row[21] is not None else None,
+            ema50_slope=float(row[22]) if row[22] is not None else None,
             # TrendEngine (ADX/DI)
             adx=float(row[23]) if row[23] is not None else None,
             adx_sma=float(row[24]) if row[24] is not None else None,

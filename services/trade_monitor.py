@@ -12,10 +12,9 @@ import sys
 import pytz
 
 from services.alpaca_service import AlpacaService
-from data.models import TradePosition, TradeDirection, ExitReason
+from data.models import TradePosition, TradeSide, ExitReason
 from data.position_respository import TradePositionRepository
 from services.candle_models import ZigZagSignalType
-from services.enhanced_order_flow_analyzer import EnhancedOrderFlowAnalyzer
 from services.order_execution_service import OrderExecutionService
 from services.candlestick_bars_service import CandleStickBarService
 from services.daily_stats_service import DailyStatsService, DailyStats
@@ -24,7 +23,7 @@ from config.settings import (
                 BREAK_EVEN_AT_R, BREAK_EVEN_USE_CASH, BREAK_EVEN_UNLOCK_FACTOR, BREAK_EVEN_OFFSET_R,
                 TRAIL_AT_R, EMA_BUFFER_ATR, ATR_MULT, TRAIL_USE_EMA8, TRAIL_USE_ATR, TRAIL_USE_SWING, TRAIL_CHOOSE, USE_LEGACY_TRAIL_LOGIC, DO_TRAIL
 )
-from services.order_flow_analyzer import EntryQuality
+from trading.unified_order_flow_analyzer import EntryQuality
 
 
 class MonitoringState(Enum):
@@ -463,7 +462,7 @@ class TradeMonitor:
                     position.current_price = current_price
 
                     # Update price extremes for trailing stops
-                    if position.direction == TradeDirection.LONG:
+                    if position.direction == TradeSide.LONG:
                         position.highest_price = max(
                             getattr(position, 'highest_price', position.entry_price),
                             current_price
@@ -526,10 +525,10 @@ class TradeMonitor:
 
         # if do_exit:
         #     await self._execute_exit(position, exit_reason, current_price)
-        if USE_LEGACY_TRAIL_LOGIC:
-            await self._update_position_stop_price(position)
-        else:
-            await self._update_position_stop_price_v2(position)
+        # if USE_LEGACY_TRAIL_LOGIC:
+        await self._update_position_stop_price(position)
+        # else:
+        #     await self._update_position_stop_price_v2(position)
 
     async def _update_position_stop_price(self, position:TradePosition):
         """Update position stop price for trailing stops."""
@@ -558,146 +557,146 @@ class TradeMonitor:
             self.logger.error(f"Failed to update trailing stop for {position.symbol}: {e}")
             raise
 
-    async def _update_position_stop_price_v2(self, position: TradePosition):
-        """Adaptive exit policy for 15-min strategy:
-           - 1.2R: optional partial (1/3)
-           - 1.5R: move stop to breakeven (R-based) OR when cash PnL >= initial risk (cash-based)
-           - 2.0R: start trailing under prior 15-min swing (long) / above prior swing (short)
-        """
-        try:
-            if not position.is_active or position.current_price <= 0:
-                return
-
-            r_now = self._current_r_multiple(position)
-            rps = self._risk_per_share(position)
-            if rps <= 0:
-                return
-
-            # ---------- 1) Partial at 1.2R ----------
-            if DO_PARTIAL_TP and (not position.partial_taken_r1_2) and r_now >= PARTIAL_AT_R and position.quantity >= 2:
-                await self._maybe_take_partial(position, PARTIAL_FRACTION)
-
-            # ---------- 2) Breakeven at 1.5R OR when cash PnL covers initial risk ----------
-            if DO_BREAK_EVEN and (not position.moved_to_breakeven):
-                move_to_be = False
-
-                # R-based trigger (preferred)
-                if r_now >= BREAK_EVEN_AT_R:
-                    move_to_be = True
-
-                # Cash-risk aware trigger (optional / additive)
-                if BREAK_EVEN_USE_CASH:
-                    # Unrealized PnL in cash terms
-                    if position.direction == TradeDirection.LONG:
-                        unreal = (position.current_price - position.entry_price) * position.quantity
-                    else:
-                        unreal = (position.entry_price - position.current_price) * position.quantity
-                    if unreal >= BREAK_EVEN_UNLOCK_FACTOR * self._risk_amount(position):
-                        move_to_be = True
-
-                if move_to_be:
-                    new_stop = self._breakeven_price(position, offset_r=BREAK_EVEN_OFFSET_R)
-                    # Only improve stop
-                    if position.direction == TradeDirection.LONG:
-                        if position.stop_loss is None or new_stop > position.stop_loss:
-                            position.stop_loss = new_stop
-                    else:
-                        if position.stop_loss is None or new_stop < position.stop_loss:
-                            position.stop_loss = new_stop
-                    position.moved_to_breakeven = True
-                    #TODO: Send exit Stop Oder to broker here
-                    await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss, position.moved_to_breakeven)
-                    self.metrics.database_queries += 1
-
-                    self.logger.info(f"{position.symbol}: moved stop to BE @ {position.stop_loss}")
-
-                    # ---------- 3) Trail at 2.0R (EMA8 + 1.5*ATR + optional swing) ----------
-            if DO_TRAIL and  r_now >= TRAIL_AT_R:
-                # Pull enough 15m bars to compute ATR & EMA
-                self.logger.info(f"{position.symbol}: Trailing started for position at R={r_now:.2f}")
-                try:
-                    candles = await self.candlestick_service.get_15min_bars(position.symbol)
-                except Exception:
-                    candles = None
-
-                if candles and len(candles) >= 3:
-                    last, prev = candles[-1], candles[-2]
-                    closes = [c.close for c in candles]
-                    highs = [c.high for c in candles]
-                    lows = [c.low for c in candles]
-
-                    atr_val = last.atr
-                    ema8_val = last.ema8
-
-                    # Candidate 1: EMA8 trail (with small ATR buffer)
-                    ema_buffer = (EMA_BUFFER_ATR or 0.0) * (atr_val if atr_val == atr_val else 0.0)  # NaN-safe
-                    if position.direction == TradeDirection.LONG:
-                        ema_trail = ema8_val - ema_buffer
-                    else:
-                        ema_trail = ema8_val + ema_buffer
-
-                    # Candidate 2: ATR trail (close ± ATR_MULT*ATR)
-                    if position.direction == TradeDirection.LONG:
-                        atr_trail = closes[-1] - (ATR_MULT * atr_val if atr_val == atr_val else 0.0)
-                    else:
-                        atr_trail = closes[-1] + (ATR_MULT * atr_val if atr_val == atr_val else 0.0)
-
-                    # Candidate 3: prior swing (your earlier logic using last two bars)
-                    swing_trail = None
-                    if TRAIL_USE_SWING and len(candles) >= 2:
-
-                        if position.direction == TradeDirection.LONG:
-                            swing_trail = min(last.low, prev.low)
-                        else:
-                            swing_trail = max(last.high, prev.high)
-
-                    # Choose the trailing stop according to policy
-                    candidates = []
-                    if TRAIL_USE_EMA8 and ema8_val == ema8_val:  # NaN check
-                        candidates.append(("ema8", ema_trail))
-                    if TRAIL_USE_ATR and atr_val == atr_val:
-                        candidates.append(("atr", atr_trail))
-                    if TRAIL_USE_SWING and swing_trail is not None:
-                        candidates.append(("swing", swing_trail))
-
-                    if candidates:
-                        if position.direction == TradeDirection.LONG:
-                            # tightest = highest stop (most protective)
-                            chosen_name, chosen_stop = max(candidates,
-                                                           key=lambda kv: kv[1]) if TRAIL_CHOOSE == "tightest" else {
-                                "ema8_only": candidates[0],
-                                "atr_only": candidates[1] if len(candidates) > 1 else candidates[0],
-                                "swing_only": ("swing", swing_trail)
-                            }.get(TRAIL_CHOOSE, max(candidates, key=lambda kv: kv[1]))
-                            chosen_stop = float(self._round_price(chosen_stop))
-                            if position.stop_loss is None or chosen_stop > position.stop_loss:
-                                position.stop_loss = chosen_stop
-                                await self.position_repo.update_position_stop_loss(position.request_id,
-                                                                                   position.stop_loss, position.moved_to_breakeven)
-                                self.metrics.database_queries += 1
-                                self.logger.info(
-                                    f"{position.symbol}: trail (LONG) via {chosen_name} -> {position.stop_loss}")
-                        else:
-                            # tightest = lowest stop for shorts
-                            chosen_name, chosen_stop = min(candidates,
-                                                           key=lambda kv: kv[1]) if TRAIL_CHOOSE == "tightest" else {
-                                "ema8_only": candidates[0],
-                                "atr_only": candidates[1] if len(candidates) > 1 else candidates[0],
-                                "swing_only": ("swing", swing_trail)
-                            }.get(TRAIL_CHOOSE, min(candidates, key=lambda kv: kv[1]))
-                            chosen_stop = float(self._round_price(chosen_stop))
-                            if position.stop_loss is None or chosen_stop < position.stop_loss:
-                                position.stop_loss = chosen_stop
-                                await self.position_repo.update_position_stop_loss(position.request_id,
-                                                                                   position.stop_loss, position.moved_to_breakeven)
-                                self.metrics.database_queries += 1
-                                self.logger.info(
-                                    f"{position.symbol}: trail (SHORT) via {chosen_name} -> {position.stop_loss}")
-
-
-        except Exception as e:
-            self.logger.error(f"Failed to update trailing/breakeven for {position.symbol}: {e}")
-            raise
+    # async def _update_position_stop_price_v2(self, position: TradePosition):
+    #     """Adaptive exit policy for 15-min strategy:
+    #        - 1.2R: optional partial (1/3)
+    #        - 1.5R: move stop to breakeven (R-based) OR when cash PnL >= initial risk (cash-based)
+    #        - 2.0R: start trailing under prior 15-min swing (long) / above prior swing (short)
+    #     """
+    #     try:
+    #         if not position.is_active or position.current_price <= 0:
+    #             return
+    #
+    #         r_now = self._current_r_multiple(position)
+    #         rps = self._risk_per_share(position)
+    #         if rps <= 0:
+    #             return
+    #
+    #         # ---------- 1) Partial at 1.2R ----------
+    #         if DO_PARTIAL_TP and (not position.partial_taken_r1_2) and r_now >= PARTIAL_AT_R and position.quantity >= 2:
+    #             await self._maybe_take_partial(position, PARTIAL_FRACTION)
+    #
+    #         # ---------- 2) Breakeven at 1.5R OR when cash PnL covers initial risk ----------
+    #         if DO_BREAK_EVEN and (not position.moved_to_breakeven):
+    #             move_to_be = False
+    #
+    #             # R-based trigger (preferred)
+    #             if r_now >= BREAK_EVEN_AT_R:
+    #                 move_to_be = True
+    #
+    #             # Cash-risk aware trigger (optional / additive)
+    #             if BREAK_EVEN_USE_CASH:
+    #                 # Unrealized PnL in cash terms
+    #                 if position.direction == TradeSide.LONG:
+    #                     unreal = (position.current_price - position.entry_price) * position.quantity
+    #                 else:
+    #                     unreal = (position.entry_price - position.current_price) * position.quantity
+    #                 if unreal >= BREAK_EVEN_UNLOCK_FACTOR * self._risk_amount(position):
+    #                     move_to_be = True
+    #
+    #             if move_to_be:
+    #                 new_stop = self._breakeven_price(position, offset_r=BREAK_EVEN_OFFSET_R)
+    #                 # Only improve stop
+    #                 if position.direction == TradeSide.LONG:
+    #                     if position.stop_loss is None or new_stop > position.stop_loss:
+    #                         position.stop_loss = new_stop
+    #                 else:
+    #                     if position.stop_loss is None or new_stop < position.stop_loss:
+    #                         position.stop_loss = new_stop
+    #                 position.moved_to_breakeven = True
+    #                 #TODO: Send exit Stop Oder to broker here
+    #                 await self.position_repo.update_position_stop_loss(position.request_id, position.stop_loss, position.moved_to_breakeven)
+    #                 self.metrics.database_queries += 1
+    #
+    #                 self.logger.info(f"{position.symbol}: moved stop to BE @ {position.stop_loss}")
+    #
+    #                 # ---------- 3) Trail at 2.0R (EMA8 + 1.5*ATR + optional swing) ----------
+    #         if DO_TRAIL and  r_now >= TRAIL_AT_R:
+    #             # Pull enough 15m bars to compute ATR & EMA
+    #             self.logger.info(f"{position.symbol}: Trailing started for position at R={r_now:.2f}")
+    #             try:
+    #                 candles = await self.candlestick_service.(position.symbol)
+    #             except Exception:
+    #                 candles = None
+    #
+    #             if candles and len(candles) >= 3:
+    #                 last, prev = candles[-1], candles[-2]
+    #                 closes = [c.close for c in candles]
+    #                 highs = [c.high for c in candles]
+    #                 lows = [c.low for c in candles]
+    #
+    #                 atr_val = last.atr
+    #                 ema8_val = last.ema8
+    #
+    #                 # Candidate 1: EMA8 trail (with small ATR buffer)
+    #                 ema_buffer = (EMA_BUFFER_ATR or 0.0) * (atr_val if atr_val == atr_val else 0.0)  # NaN-safe
+    #                 if position.direction == TradeSide.LONG:
+    #                     ema_trail = ema8_val - ema_buffer
+    #                 else:
+    #                     ema_trail = ema8_val + ema_buffer
+    #
+    #                 # Candidate 2: ATR trail (close ± ATR_MULT*ATR)
+    #                 if position.direction == TradeSide.LONG:
+    #                     atr_trail = closes[-1] - (ATR_MULT * atr_val if atr_val == atr_val else 0.0)
+    #                 else:
+    #                     atr_trail = closes[-1] + (ATR_MULT * atr_val if atr_val == atr_val else 0.0)
+    #
+    #                 # Candidate 3: prior swing (your earlier logic using last two bars)
+    #                 swing_trail = None
+    #                 if TRAIL_USE_SWING and len(candles) >= 2:
+    #
+    #                     if position.direction == TradeSide.LONG:
+    #                         swing_trail = min(last.low, prev.low)
+    #                     else:
+    #                         swing_trail = max(last.high, prev.high)
+    #
+    #                 # Choose the trailing stop according to policy
+    #                 candidates = []
+    #                 if TRAIL_USE_EMA8 and ema8_val == ema8_val:  # NaN check
+    #                     candidates.append(("ema8", ema_trail))
+    #                 if TRAIL_USE_ATR and atr_val == atr_val:
+    #                     candidates.append(("atr", atr_trail))
+    #                 if TRAIL_USE_SWING and swing_trail is not None:
+    #                     candidates.append(("swing", swing_trail))
+    #
+    #                 if candidates:
+    #                     if position.direction == TradeSide.LONG:
+    #                         # tightest = highest stop (most protective)
+    #                         chosen_name, chosen_stop = max(candidates,
+    #                                                        key=lambda kv: kv[1]) if TRAIL_CHOOSE == "tightest" else {
+    #                             "ema8_only": candidates[0],
+    #                             "atr_only": candidates[1] if len(candidates) > 1 else candidates[0],
+    #                             "swing_only": ("swing", swing_trail)
+    #                         }.get(TRAIL_CHOOSE, max(candidates, key=lambda kv: kv[1]))
+    #                         chosen_stop = float(self._round_price(chosen_stop))
+    #                         if position.stop_loss is None or chosen_stop > position.stop_loss:
+    #                             position.stop_loss = chosen_stop
+    #                             await self.position_repo.update_position_stop_loss(position.request_id,
+    #                                                                                position.stop_loss, position.moved_to_breakeven)
+    #                             self.metrics.database_queries += 1
+    #                             self.logger.info(
+    #                                 f"{position.symbol}: trail (LONG) via {chosen_name} -> {position.stop_loss}")
+    #                     else:
+    #                         # tightest = lowest stop for shorts
+    #                         chosen_name, chosen_stop = min(candidates,
+    #                                                        key=lambda kv: kv[1]) if TRAIL_CHOOSE == "tightest" else {
+    #                             "ema8_only": candidates[0],
+    #                             "atr_only": candidates[1] if len(candidates) > 1 else candidates[0],
+    #                             "swing_only": ("swing", swing_trail)
+    #                         }.get(TRAIL_CHOOSE, min(candidates, key=lambda kv: kv[1]))
+    #                         chosen_stop = float(self._round_price(chosen_stop))
+    #                         if position.stop_loss is None or chosen_stop < position.stop_loss:
+    #                             position.stop_loss = chosen_stop
+    #                             await self.position_repo.update_position_stop_loss(position.request_id,
+    #                                                                                position.stop_loss, position.moved_to_breakeven)
+    #                             self.metrics.database_queries += 1
+    #                             self.logger.info(
+    #                                 f"{position.symbol}: trail (SHORT) via {chosen_name} -> {position.stop_loss}")
+    #
+    #
+    #     except Exception as e:
+    #         self.logger.error(f"Failed to update trailing/breakeven for {position.symbol}: {e}")
+    #         raise
     def _should_exit_time(self, position: TradePosition) -> bool:
         """Check if position should be exited due to configured time."""
         exit_time_str = EXIT_ALL_TIME
@@ -725,125 +724,125 @@ class TradeMonitor:
             self.logger.error(f"Invalid exit_time_pst format '{exit_time_str}'. Use HH:MM format: {e}")
             return False
 
-    async def _should_exit_technical_on_15(self, position: TradePosition, current_price: float ) -> bool:
-        """
-        Check if position should be exited based on 15-minute technical conditions.
-        Only runs after 25 minutes from position entry time.
-
-        Args:
-            position: The trading position to check
-            current_price: Current market price
-
-        Returns:
-            bool: True if technical exit conditions are met
-        """
-        try:
-
-
-            # Add your 15-minute technical analysis logic here
-            # Get 5-minute bars (need at least 2 bars for the pattern)
-            candles = await self.candlestick_service.get_15min_bars(position.symbol, limit=75)
-            if not candles or len(candles) < 2:
-                self.logger.debug(f"{position.symbol}: Insufficient 5-min bars for technical analysis")
-                return False
-
-            # ofa = EnhancedOrderFlowAnalyzer()
-            # ofa_result = ofa.analyze_order_flow_pattern(candles)
-            # trd_score = ofa.calculate_trade_score(candles, ofa_result)
-            #
-            # if trd_score.primary_direction == 'short' and trd_score.entry_quality in (EntryQuality.GOOD,EntryQuality.EXCELLENT) and trd_score.confidence >= 80:
-            #     return True
-
-
-            # Get the last two bars
-            current_bar = candles[-1]
-            prev_bar = candles[-2]
-            day_open = position.report_bag.get('day_open')
-
-            if  current_bar.vwap > current_bar.close :
-                return True
-
-            if  day_open > current_bar.close :
-                return True
-        except Exception as e:
-            self.logger.error(f"Error in 15-min technical exit check for {position.symbol}: {e}")
-            return False
-
-    async def _should_exit_technical_on_5(self, position: TradePosition, current_price: float, daily_stats: DailyStats) -> bool:
-        """
-        Check if position should be exited based on technical conditions.
-
-        Looks for:
-        1. Red bar with at least 45% body and 15% or less bottom wick
-        2. Followed by zigzag top signal with less than 15% bottom wick
-
-        Args:
-            position: The trading position to check
-            current_price: Current market price
-
-        Returns:
-            bool: True if technical exit conditions are met
-        """
-        try:
-            # Get 5-minute bars (need at least 2 bars for the pattern)
-            candles = await self.candlestick_service.get_5min_bars(position.symbol, limit=200)
-
-            if not candles or len(candles) < 2:
-                self.logger.debug(f"{position.symbol}: Insufficient 5-min bars for technical analysis")
-                return False
-            ofa = EnhancedOrderFlowAnalyzer()
-            ofa_result = ofa.analyze_order_flow_pattern(candles)
-            trd_score = ofa.calculate_trade_score(candles, ofa_result)
-
-            if trd_score.primary_direction == 'short' and trd_score.entry_quality in (EntryQuality.GOOD,
-                                                                                      EntryQuality.EXCELLENT) and trd_score.confidence >= 80:
-                return True
-                # Get the last two bars
-            current_bar = candles[-1]
-            prev_bar = candles[-2]
-
-            current_bar_red = self._is_red_bar_with_body_and_wick(current_bar)
-            prev_bar_red = self._is_red_bar_with_body_and_wick(prev_bar)
-
-            has_current_bar_z_signal = current_bar.zSignal is not None and current_bar.zSignal.signal_type == ZigZagSignalType.TOP
-            has_prev_bar_z_signal = prev_bar.zSignal is not None and prev_bar.zSignal
-            # json_str = position.report_bag
-            # data = json.loads(json_str)
-            ib_high = position.report_bag.get('ib_high')
-            ib_low = position.report_bag.get('ib_low')
-
-            first_resistance_check = False
-            second_resistance_check = False
-            is_exit_signal = False
-            ib_high_resistance_check = False
-            if ib_high and ib_low:
-                first_resistance = ib_high + (ib_high - ib_low)
-                second_resistance = first_resistance + (ib_high - ib_low)
-
-                # ib_high_resistance_check = (self._range_check(current_bar.close, ib_high, current_bar.high, 0, 10)
-                #             or self._range_check(prev_bar.close, ib_high, prev_bar.high, 0, 10))
-
-                first_resistance_check = (self._range_check(current_bar.close, first_resistance, current_bar.high, 0, 10  )
-                                          or self._range_check(prev_bar.close, first_resistance, prev_bar.high, 0, 10  ))
-                second_resistance_check = (self._range_check(current_bar.close, second_resistance, current_bar.high, 0, 10)
-                            or self._range_check(prev_bar.close, second_resistance, prev_bar.high, 0, 10))
-
-                if position.entry_price > ib_high + (ib_high - ib_low)/2 and position.entry_price < first_resistance:
-                    is_exit_signal = has_current_bar_z_signal and (second_resistance_check)
-                else:
-                    is_exit_signal = has_current_bar_z_signal and (first_resistance_check or second_resistance_check)
-
-
-            # is_exit_signal = has_current_bar_z_signal and (first_resistance_check or second_resistance_check)# or ib_high_resistance_check)
-            if is_exit_signal == False:
-                is_exit_signal = has_prev_bar_z_signal and current_bar_red and (first_resistance_check or second_resistance_check)
-
-            return is_exit_signal
-
-        except Exception as e:
-            self.logger.error(f"Error in technical exit check for {position.symbol}: {e}")
-            return False
-
+    # async def _should_exit_technical_on_15(self, position: TradePosition, current_price: float ) -> bool:
+    #     """
+    #     Check if position should be exited based on 15-minute technical conditions.
+    #     Only runs after 25 minutes from position entry time.
+    #
+    #     Args:
+    #         position: The trading position to check
+    #         current_price: Current market price
+    #
+    #     Returns:
+    #         bool: True if technical exit conditions are met
+    #     """
+    #     try:
+    #
+    #
+    #         # Add your 15-minute technical analysis logic here
+    #         # Get 5-minute bars (need at least 2 bars for the pattern)
+    #         candles = await self.candlestick_service.get_15min_bars(position.symbol, limit=75)
+    #         if not candles or len(candles) < 2:
+    #             self.logger.debug(f"{position.symbol}: Insufficient 5-min bars for technical analysis")
+    #             return False
+    #
+    #         # ofa = EnhancedOrderFlowAnalyzer()
+    #         # ofa_result = ofa.analyze_order_flow_pattern(candles)
+    #         # trd_score = ofa.calculate_trade_score(candles, ofa_result)
+    #         #
+    #         # if trd_score.primary_direction == 'short' and trd_score.entry_quality in (EntryQuality.GOOD,EntryQuality.EXCELLENT) and trd_score.confidence >= 80:
+    #         #     return True
+    #
+    #
+    #         # Get the last two bars
+    #         current_bar = candles[-1]
+    #         prev_bar = candles[-2]
+    #         day_open = position.report_bag.get('day_open')
+    #
+    #         if  current_bar.vwap > current_bar.close :
+    #             return True
+    #
+    #         if  day_open > current_bar.close :
+    #             return True
+    #     except Exception as e:
+    #         self.logger.error(f"Error in 15-min technical exit check for {position.symbol}: {e}")
+    #         return False
+    #
+    # async def _should_exit_technical_on_5(self, position: TradePosition, current_price: float, daily_stats: DailyStats) -> bool:
+    #     """
+    #     Check if position should be exited based on technical conditions.
+    #
+    #     Looks for:
+    #     1. Red bar with at least 45% body and 15% or less bottom wick
+    #     2. Followed by zigzag top signal with less than 15% bottom wick
+    #
+    #     Args:
+    #         position: The trading position to check
+    #         current_price: Current market price
+    #
+    #     Returns:
+    #         bool: True if technical exit conditions are met
+    #     """
+    #     try:
+    #         # Get 5-minute bars (need at least 2 bars for the pattern)
+    #         candles = await self.candlestick_service.get_5min_bars(position.symbol, limit=200)
+    #
+    #         if not candles or len(candles) < 2:
+    #             self.logger.debug(f"{position.symbol}: Insufficient 5-min bars for technical analysis")
+    #             return False
+    #         ofa = EnhancedOrderFlowAnalyzer()
+    #         ofa_result = ofa.analyze_order_flow_pattern(candles)
+    #         trd_score = ofa.calculate_trade_score(candles, ofa_result)
+    #
+    #         if trd_score.primary_direction == 'short' and trd_score.entry_quality in (EntryQuality.GOOD,
+    #                                                                                   EntryQuality.EXCELLENT) and trd_score.confidence >= 80:
+    #             return True
+    #             # Get the last two bars
+    #         current_bar = candles[-1]
+    #         prev_bar = candles[-2]
+    #
+    #         current_bar_red = self._is_red_bar_with_body_and_wick(current_bar)
+    #         prev_bar_red = self._is_red_bar_with_body_and_wick(prev_bar)
+    #
+    #         has_current_bar_z_signal = current_bar.zSignal is not None and current_bar.zSignal.signal_type == ZigZagSignalType.TOP
+    #         has_prev_bar_z_signal = prev_bar.zSignal is not None and prev_bar.zSignal
+    #         # json_str = position.report_bag
+    #         # data = json.loads(json_str)
+    #         ib_high = position.report_bag.get('ib_high')
+    #         ib_low = position.report_bag.get('ib_low')
+    #
+    #         first_resistance_check = False
+    #         second_resistance_check = False
+    #         is_exit_signal = False
+    #         ib_high_resistance_check = False
+    #         if ib_high and ib_low:
+    #             first_resistance = ib_high + (ib_high - ib_low)
+    #             second_resistance = first_resistance + (ib_high - ib_low)
+    #
+    #             # ib_high_resistance_check = (self._range_check(current_bar.close, ib_high, current_bar.high, 0, 10)
+    #             #             or self._range_check(prev_bar.close, ib_high, prev_bar.high, 0, 10))
+    #
+    #             first_resistance_check = (self._range_check(current_bar.close, first_resistance, current_bar.high, 0, 10  )
+    #                                       or self._range_check(prev_bar.close, first_resistance, prev_bar.high, 0, 10  ))
+    #             second_resistance_check = (self._range_check(current_bar.close, second_resistance, current_bar.high, 0, 10)
+    #                         or self._range_check(prev_bar.close, second_resistance, prev_bar.high, 0, 10))
+    #
+    #             if position.entry_price > ib_high + (ib_high - ib_low)/2 and position.entry_price < first_resistance:
+    #                 is_exit_signal = has_current_bar_z_signal and (second_resistance_check)
+    #             else:
+    #                 is_exit_signal = has_current_bar_z_signal and (first_resistance_check or second_resistance_check)
+    #
+    #
+    #         # is_exit_signal = has_current_bar_z_signal and (first_resistance_check or second_resistance_check)# or ib_high_resistance_check)
+    #         if is_exit_signal == False:
+    #             is_exit_signal = has_prev_bar_z_signal and current_bar_red and (first_resistance_check or second_resistance_check)
+    #
+    #         return is_exit_signal
+    #
+    #     except Exception as e:
+    #         self.logger.error(f"Error in technical exit check for {position.symbol}: {e}")
+    #         return False
+    #
     def _range_check(self, low: float, mid: float, high: float, above_mid_threshold: float,
                     below_mid_threshold: float = None) -> bool:
         """
@@ -968,14 +967,14 @@ class TradeMonitor:
             return False
     def _should_exit_stop_loss(self, position: TradePosition, current_price: float) -> bool:
         """Check if stop loss should trigger."""
-        if position.direction == TradeDirection.LONG:
+        if position.direction == TradeSide.LONG:
             return current_price <= position.stop_loss
         else:
             return current_price >= position.stop_loss
 
     def _should_exit_target(self, position: TradePosition, current_price: float) -> bool:
         """Check if target should trigger."""
-        if position.direction == TradeDirection.LONG:
+        if position.direction == TradeSide.LONG:
             return current_price >= position.target
         else:
             return current_price <= position.target
@@ -1056,7 +1055,7 @@ class TradeMonitor:
             rounded_exit_price = float(self._round_price(exit_price))
 
             # Calculate P&L
-            if position.direction == TradeDirection.LONG:
+            if position.direction == TradeSide.LONG:
                 pnl = (rounded_exit_price - position.entry_price) * position.quantity
             else:
                 pnl = (position.entry_price - rounded_exit_price) * position.quantity
@@ -1284,14 +1283,14 @@ class TradeMonitor:
         rps = self._risk_per_share(p)
         if rps <= 0 or p.current_price <= 0:
             return 0.0
-        move = (p.current_price - p.entry_price) if p.direction == TradeDirection.LONG else (
+        move = (p.current_price - p.entry_price) if p.direction == TradeSide.LONG else (
                     p.entry_price - p.current_price)
         return move / rps
 
     def _breakeven_price(self, p: TradePosition, offset_r: float = 0.0) -> float:
         rps = self._risk_per_share(p)
         offset = offset_r * rps
-        be = p.entry_price + (offset if p.direction == TradeDirection.LONG else -offset)
+        be = p.entry_price + (offset if p.direction == TradeSide.LONG else -offset)
         return float(self._round_price(be))
 
     async def _maybe_take_partial(self, p: TradePosition, fraction: float) -> None:

@@ -224,12 +224,10 @@ class SessionAwareBarAnalyzer:
             SessionAwareResult with phase-adjusted signals
         """
         idx = len(candles) - 1
-        session_ctx_passed = True
         # Update or create session context
         if session_ctx:
             self._session_ctx = session_ctx
         elif self._session_ctx is None:
-            session_ctx_passed = False
             self._session_ctx = self.create_session(
                 session_date=session_date,
                 prior_close=prior_day_close or 0,
@@ -238,7 +236,7 @@ class SessionAwareBarAnalyzer:
             )
         
         # Update session context with current bar
-        if session_ctx_passed:
+        if self._session_ctx.current_bar_idx == idx - 1:
             self._session_ctx = self.session_builder.update(
                 self._session_ctx, candles, idx, ema, ema39_upper, ema39_lower, prior_high, prior_low )
         else:

@@ -280,7 +280,7 @@ class TradeGate:
         # =====================================================================
         # STEP 2: CD Gate (hard gate)
         # =====================================================================
-        cd_result = CDGate.check(cd_state, "long", result.base_quality)
+        cd_result = CDGate.check(cd_state, "long", result.base_quality, trade_decision.setup.value)
 
         result.cd_passed = cd_result.passed
         result.cd_multiplier = cd_result.quality_multiplier
@@ -477,14 +477,15 @@ class TradeGate:
         cls,
         cd_state: CDState,
         direction: str,
-        base_quality: float
+        base_quality: float,
+        setup_type: str = 'unknown'
     ) -> CDGateResult:
         """
         Quick CD-only gate check.
 
         Use when you just need CD gate without full TradeDecision.
         """
-        return CDGate.check(cd_state, direction, base_quality)
+        return CDGate.check(cd_state, direction, base_quality, setup_type)
 
     # =========================================================================
     # IB-ONLY CHECK (Skip TradeDecision and CD)

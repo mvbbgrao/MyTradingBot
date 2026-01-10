@@ -23,7 +23,7 @@ from typing import List, Dict, Optional, Tuple, Any, TYPE_CHECKING
 from enum import Enum
 from zoneinfo import ZoneInfo
 
-from database.models import Candle, MMR
+from services.candle_models import Candle, MMR
 from trading.order_flow_models import (
     OFConfig, OFSScore, OFSDecision, TradeabilityConfig, OFSScore, OFSDecision, TradeAction, SignalStrength, EntryQuality
 )

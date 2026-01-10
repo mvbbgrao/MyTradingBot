@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import List, Dict, Optional, Tuple, Any
 import math
-from database.models import Candle, MMR, VWAPBucket, FlowState
+from services.candle_models import Candle, MMR, VWAPBucket, FlowState
 from trading.candle_enricher import CandleEnricher
 from trading.pattern_analyzer import PatternAnalyzer
 from trading.order_flow_models import (

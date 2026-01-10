@@ -28,7 +28,7 @@ from typing import List, Dict, Optional, Tuple
 import statistics
 from zoneinfo import ZoneInfo
 
-from database.models import Candle
+from services.candle_models import Candle
 from trading.order_flow_models import OFConfig
 
 

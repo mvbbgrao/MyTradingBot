@@ -8,7 +8,7 @@ from enum import Enum
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from database.models import DailyStats
+from services.daily_stats_service import DailyStats
 
 
 class ProfileWidth(Enum):
@@ -54,10 +54,10 @@ class ProfileWidthResult:
 def analyze_profile_width(
         stats: DailyStats,
         # ATR-based thresholds (primary method)
-        very_compressed_atr: float = 0.5,
-        compressed_atr: float = 0.8,
-        wide_atr: float = 1.5,
-        very_wide_atr: float = 2.0,
+        very_compressed_atr: float = 0.25,
+        compressed_atr: float = 0.4,
+        wide_atr: float = 0.85,
+        very_wide_atr: float = 1.2,
 ) -> Optional[ProfileWidthResult]:
     """
     Analyze profile width from DailyStats.

@@ -109,7 +109,8 @@ class BarrierType(Enum):
     VWAP_LOWER_1 = "vwap_lower_1"
     IB_HIGH = "ib_high"
     IB_LOW = "ib_low"
-    IB_EXTN = "ib_extension"
+    IB_EXTN_1 = "ib_extension_1"
+    IB_EXTN_2 = "ib_extension_2"
     BODY_HIGH = "body_high"
     BODY_LOW = "body_low"
     SWING_HIGH = "swing_high"
@@ -1190,13 +1191,13 @@ class MarketStructureAnalyzer:
                     # Narrow IB: only add 2x extensions
                     barriers.append(Barrier(
                         price=ib_ext_2x_up,
-                        barrier_type=BarrierType.IB_EXTN,
+                        barrier_type=BarrierType.IB_EXTN_2,
                         strength=BarrierStrength.MODERATE,
                         is_resistance=current_price > ib_ext_2x_up
                     ))
                     barriers.append(Barrier(
                         price=ib_ext_2x_down,
-                        barrier_type=BarrierType.IB_EXTN,
+                        barrier_type=BarrierType.IB_EXTN_2,
                         strength=BarrierStrength.MODERATE,
                         is_resistance=current_price > ib_ext_2x_down
                     ))
@@ -1208,25 +1209,25 @@ class MarketStructureAnalyzer:
 
                     barriers.append(Barrier(
                         price=ib_ext_1x_up,
-                        barrier_type=BarrierType.IB_EXTN,
+                        barrier_type=BarrierType.IB_EXTN_1,
                         strength=BarrierStrength.MODERATE,
                         is_resistance=current_price > ib_ext_1x_up
                     ))
                     barriers.append(Barrier(
                         price=ib_ext_1x_down,
-                        barrier_type=BarrierType.IB_EXTN,
+                        barrier_type=BarrierType.IB_EXTN_1,
                         strength=BarrierStrength.MODERATE,
                         is_resistance=current_price > ib_ext_1x_down
                     ))
                     barriers.append(Barrier(
                         price=ib_ext_2x_up,
-                        barrier_type=BarrierType.IB_EXTN,
+                        barrier_type=BarrierType.IB_EXTN_2,
                         strength=BarrierStrength.MODERATE,
                         is_resistance=current_price > ib_ext_2x_up
                     ))
                     barriers.append(Barrier(
                         price=ib_ext_2x_down,
-                        barrier_type=BarrierType.IB_EXTN,
+                        barrier_type=BarrierType.IB_EXTN_2,
                         strength=BarrierStrength.MODERATE,
                         is_resistance=current_price > ib_ext_2x_down
                     ))
@@ -1279,8 +1280,8 @@ class MarketStructureAnalyzer:
 
         # body_high = max(max(c.open, c.close) for c in candles)
         # body_low = min(min(c.open, c.close) for c in candles)
-        session_high = max(c.high for c in candles)
-        session_low = min(c.low for c in candles)
+        # session_high = max(c.high for c in candles)
+        # session_low = min(c.low for c in candles)
 
         # if body_high < session_high:
         #     barriers.append(Barrier(
@@ -1306,6 +1307,15 @@ class MarketStructureAnalyzer:
         touch_tolerance = atr * self.barrier_tolerance
         break_threshold = atr * self.barrier_break_atr_pct
 
+        # Barrier types that should NEVER flip (anchored reference levels)
+        NO_FLIP_BARRIERS = {
+            BarrierType.YESTERDAY_HIGH,
+            BarrierType.YESTERDAY_LOW,
+            BarrierType.YESTERDAY_POC,
+            BarrierType.YESTERDAY_VAH,
+            BarrierType.YESTERDAY_VAL,
+        }
+
         for barrier in self.barriers:
             for i, candle in enumerate(candles):
                 is_inside_bar = False
@@ -1322,8 +1332,8 @@ class MarketStructureAnalyzer:
 
                 bar_near_barrier = touched_high or touched_low
 
-                # RECLAIM LOGIC - re-flip broken barriers based on price position
-                if barrier.broken:
+                # RECLAIM LOGIC - Skip for anchored levels (they don't flip)
+                if barrier.broken and barrier.barrier_type not in NO_FLIP_BARRIERS:
                     if barrier.is_resistance and candle.close > barrier.price + break_threshold:
                         # Price reclaimed above - flip back to support
                         barrier.is_resistance = False
@@ -1371,7 +1381,22 @@ class MarketStructureAnalyzer:
                                 barrier.confirmed_by_inside_bar = True
                                 barrier.strength = BarrierStrength.CONFIRMED
 
-                # BREAK DETECTION
+                # BREAK DETECTION - Skip for anchored levels (they don't flip)
+                if barrier.barrier_type in NO_FLIP_BARRIERS:
+                    # Mark as broken for tracking, but DON'T flip is_resistance
+                    if barrier.is_resistance:
+                        if candle.close > barrier.price + break_threshold:
+                            barrier.broken = True
+                            barrier.broken_bar = i
+                            # Keep is_resistance = True (stays resistance)
+                    else:
+                        if candle.close < barrier.price - break_threshold:
+                            barrier.broken = True
+                            barrier.broken_bar = i
+                            # Keep is_resistance = False (stays support)
+                    continue
+
+                # Normal break detection with flip for dynamic barriers
                 if barrier.is_resistance:
                     if candle.close > barrier.price + break_threshold:
                         barrier.original_resistance = True
@@ -2122,27 +2147,58 @@ class IntegratedAnalyzer:
         session_ctx = self.session_bar_analyzer.get_session_context()
 
         reasoning_chain.append(
-            f"Session: Phase={session_result.session_phase.value} | "
-            f"Style={session_result.recommended_style.value}"
+            f"Session: Phase={session_result.session_phase.value} | Style={session_result.recommended_style.value}"
+        )
+        reasoning_chain.append(
+            f"Bar: {bar_result.bar_type.value} | Trend: {bar_result.trend.value}"
+        )
+        reasoning_chain.append(
+            f"Setup: {bar_result.setup.value} (Q:{bar_result.setup_quality:.0f} -- adj Q:{session_result.adjusted_quality:.0f}) | "
+            f"Signal: {session_result.adjusted_signal.value}"
         )
 
-        # Use session_ctx for IB levels (accumulated state)
-        ib_high = session_ctx.ib_high if session_ctx else session_result.ib_high
-        ib_low = session_ctx.ib_low if session_ctx else session_result.ib_low
-        ib_complete = session_ctx.ib_complete if session_ctx else session_result.ib_complete
+        if session_result.signal_modified:
+            reasoning_chain.append(f"Signal Modified: {session_result.modification_reason}")
 
-        # ===== 4. SESSION PERMISSION CHECK =====
+        if bar_result.impulse_analysis and bar_result.impulse_analysis.is_impulse:
+            imp = bar_result.impulse_analysis
+            reasoning_chain.append(
+                f"Impulse: {'STRONG' if imp.is_strong_impulse else ''} {imp.direction} (RvA:{imp.range_vs_atr:.1f})"
+            )
+
+        if bar_result.volume_analysis:
+            reasoning_chain.append(f"Volume: {bar_result.volume_analysis.confirmation.value}")
+
+        if bar_result.location_analysis:
+            loc = bar_result.location_analysis
+            if loc.at_resistance or loc.at_support or loc.broke_resistance or loc.broke_support:
+                loc_parts = []
+                if loc.at_support: loc_parts.append("at SUP")
+                if loc.at_resistance: loc_parts.append("at RES")
+                if loc.broke_support: loc_parts.append("BROKE_SUP")
+                if loc.broke_resistance: loc_parts.append("BROKE_RES")
+                reasoning_chain.append(f"Location: {' | '.join(loc_parts)}")
+
+        if bar_result.two_bar_pattern and bar_result.two_bar_pattern.pattern != TwoBarPattern.NONE:
+            reasoning_chain.append(
+                f"Two-Bar: {bar_result.two_bar_pattern.pattern.value} ({bar_result.two_bar_pattern.direction})"
+            )
+
+        # 3. SESSION PERMISSION CHECK
         session_permits = True
         session_block_reason = None
 
         if session_result.session_phase == SessionPhase.INITIAL_BALANCE:
             session_permits = False
             session_block_reason = "Initial Balance - NO TRADE"
+            reasoning_chain.append("Session: IB forming, no trades")
         elif session_result.adjusted_signal == EntrySignal.NO_TRADE and session_result.signal_modified:
             session_permits = False
             session_block_reason = session_result.modification_reason
+            reasoning_chain.append(f"Session blocked: {session_block_reason}")
 
-        # ===== 5. VAH/VAL LOGIC =====
+        # 4. VAH/VAL BREAK TRACKING (Early Session)
+        current_close = candles[-1].close
         vah_broken = False
         val_broken = False
         early_session_tradable = True
@@ -2154,32 +2210,45 @@ class IntegratedAnalyzer:
 
             if self.yesterday_vah:
                 vah_threshold = self.yesterday_vah + current_atr * vah_break_pct
-                vah_broken = current_price > vah_threshold
+                vah_broken = current_close > vah_threshold
+                reasoning_chain.append(
+                    f"VAH: {self.yesterday_vah:.2f} | Threshold: {vah_threshold:.2f} | "
+                    f"{'BROKEN' if vah_broken else 'not broken'}"
+                )
 
             if self.yesterday_val:
                 val_threshold = self.yesterday_val - current_atr * val_break_pct
-                val_broken = current_price < val_threshold
+                val_broken = current_close < val_threshold
+                reasoning_chain.append(
+                    f"VAL: {self.yesterday_val:.2f} | Threshold: {val_threshold:.2f} | "
+                    f"{'BROKEN' if val_broken else 'not broken'}"
+                )
 
             early_session_tradable = vah_broken or val_broken
+            if not early_session_tradable:
+                reasoning_chain.append("Early session NOT tradable (no VAH/VAL break)")
 
-        # ===== 6. COMBINE PERMISSIONS =====
+        # 5. COMBINE PERMISSIONS
         structure_allows_long = structure.can_trade_long
         structure_allows_short = structure.can_trade_short
 
         if is_early and self.config.get('require_vah_val_early', True):
             if not vah_broken:
                 structure_allows_long = False
+                if structure.can_trade_long:
+                    reasoning_chain.append("Early session: Longs blocked (VAH not broken)")
             if not val_broken:
                 structure_allows_short = False
+                if structure.can_trade_short:
+                    reasoning_chain.append("Early session: Shorts blocked (VAL not broken)")
 
-        # ===== 7. RED BAR / EMA20 RULES =====
+        # 6. RED BAR RULE WITH EXCEPTIONS
+        current_candle = candles[-1]
         is_red_bar = current_candle.close < current_candle.open
         red_bar_blocks_long = False
         red_bar_exception = None
-        ema20_blocks_long = False
 
         if is_red_bar and structure_allows_long:
-            # Check exceptions
             if bar_result.bar_type == BarType.INSIDE_BAR:
                 red_bar_exception = "inside_bar"
             elif bar_result.bar_type == BarType.HAMMER:
@@ -2188,25 +2257,41 @@ class IntegratedAnalyzer:
                 red_bar_exception = "engulfing_bull"
             elif bar_result.trend == TrendState.PULLBACK_IN_UP:
                 red_bar_exception = "pullback_in_uptrend"
-            else:
+            elif len(candles) > 1:
                 candle_range = current_candle.high - current_candle.low
                 if candle_range > 0:
                     lower_wick = min(current_candle.open, current_candle.close) - current_candle.low
                     if lower_wick / candle_range > self.config.get('rejection_wick_pct', 0.50):
                         red_bar_exception = "rejection_wick"
 
-            if not red_bar_exception:
+            if red_bar_exception:
+                reasoning_chain.append(f"Red bar exception: {red_bar_exception}")
+            else:
                 red_bar_blocks_long = True
                 structure_allows_long = False
+                reasoning_chain.append("Red bar blocks longs (no exception)")
 
-        # EMA20 hard block
-        candle_ema20 = getattr(current_candle, 'ema20', None)
-        if (candle_ema20 is not None and current_price < candle_ema20
-                and current_price < ema39 and self.bar_timeframe_minutes == 5):
+        # 6B. EMA20 HARD BLOCK RULES
+        current_close = candles[-1].close
+        ema20_blocks_long = False
+        ema20_block_reasons = []
+
+        # Rule 1: Daily EMA20 hard block
+        # if daily_ema20 is not None and current_close < daily_ema20:
+        #     ema20_blocks_long = True
+        #     ema20_block_reasons.append(f"daily_ema20={daily_ema20:.2f}")
+        #     structure_allows_long = False
+        #     reasoning_chain.append(f"EMA20 HARD BLOCK: Price {current_close:.2f} < Daily EMA20 {daily_ema20:.2f}")
+
+        # Rule 2: 5-min candle EMA20 hard block (candle.ema20 attribute)
+        candle_ema20 = getattr(candles[-1], 'ema20', None)
+        if candle_ema20 is not None and current_close < candle_ema20 and current_close < ema39 and self.bar_timeframe_minutes == 5:
             ema20_blocks_long = True
+            ema20_block_reasons.append(f"candle_ema20={candle_ema20:.2f}")
             structure_allows_long = False
+            reasoning_chain.append(f"EMA20 HARD BLOCK: Price {current_close:.2f} < 5min EMA20 {candle_ema20:.2f}")
 
-        # ===== 8. DETERMINE FINAL SIGNAL =====
+        # 7. DETERMINE FINAL SIGNAL
         execute_now = False
         direction = "none"
         entry_timing = "none"
@@ -2222,68 +2307,113 @@ class IntegratedAnalyzer:
         if not session_permits:
             direction = "none"
             blocked_by = session_block_reason
+            reasoning_chain.append(f"SESSION BLOCKS: {blocked_by}")
         elif bar_direction == "long":
             if structure_allows_long:
                 direction = "long"
                 if adjusted_signal == EntrySignal.ENTER_LONG:
                     execute_now = True
                     entry_timing = "now"
+                    reasoning_chain.append("LONG: Structure + Session allow, Signal = ENTER")
                 else:
                     entry_timing = "wait_trigger"
+                    reasoning_chain.append("LONG: Structure + Session allow, Signal = WAIT")
             else:
                 direction = "none"
                 if red_bar_blocks_long:
                     blocked_by = "Red bar blocks longs"
                 elif ema20_blocks_long:
-                    blocked_by = "EMA20 hard block"
+                    blocked_by = f"EMA20 hard block ({', '.join(ema20_block_reasons)})"
                 elif not early_session_tradable:
                     blocked_by = "VAH not broken - early session"
                 else:
                     blocked_by = structure.structural_bias.reason_no_longs or "Structure blocks longs"
+                reasoning_chain.append(f"LONG blocked: {blocked_by}")
         elif bar_direction == "short":
             if structure_allows_short:
                 direction = "short"
                 if adjusted_signal == EntrySignal.ENTER_SHORT:
                     execute_now = True
                     entry_timing = "now"
+                    reasoning_chain.append("SHORT: Structure + Session allow, Signal = ENTER")
                 else:
                     entry_timing = "wait_trigger"
+                    reasoning_chain.append("SHORT: Structure + Session allow, Signal = WAIT")
             else:
                 direction = "none"
                 if not early_session_tradable:
                     blocked_by = "VAL not broken - early session"
                 else:
                     blocked_by = structure.structural_bias.reason_no_shorts or "Structure blocks shorts"
+                reasoning_chain.append(f"SHORT blocked: {blocked_by}")
         else:
-            # No bar signal - check structure preference
             if structure_allows_long and not structure_allows_short:
                 direction = "long"
                 entry_timing = "wait_setup"
+                reasoning_chain.append("WATCH LONG: Structure allows, waiting for setup")
             elif structure_allows_short and not structure_allows_long:
                 direction = "short"
                 entry_timing = "wait_setup"
+                reasoning_chain.append("WATCH SHORT: Structure allows, waiting for setup")
             elif structure_allows_long and structure_allows_short:
                 direction = structure.preferred_direction
                 entry_timing = "wait_setup"
+                reasoning_chain.append(f"WATCH {direction.upper()}: Either allowed")
             else:
                 direction = "none"
-                blocked_by = "Structure blocks all directions"
+                if not early_session_tradable:
+                    blocked_by = "VAH/VAL not broken - early session"
+                else:
+                    blocked_by = "Structure blocks all directions"
+                reasoning_chain.append(f"NO TRADE: {blocked_by}")
 
-        # ===== 9. STOPS/TARGETS =====
+        # 8. CALCULATE STOPS/TARGETS
+        current_price = current_candle.close
         stop_target = calculate_stop_target(
             direction=direction if direction in ["long", "short"] else "none",
             current_price=current_price,
             barriers=structure.barrier_analysis.barriers,
-            atr=current_atr,
-            config=self.config
+            atr=current_atr, config=self.config
         )
 
-        # ===== 10. BUILD TRADE DECISION =====
-        structure_permits = (
-                (direction == "long" and structure_allows_long) or
-                (direction == "short" and structure_allows_short) or
-                (direction in ["either", "long", "short"] and entry_timing == "wait_setup")
-        )
+        stop_price = bar_result.stop_price or stop_target["stop_price"]
+        target_price = stop_target["target_price"]
+        risk_reward = stop_target["risk_reward"]
+        if risk_reward is None:
+            risk_reward = 0.0
+            if stop_price and target_price:
+                if direction == "long":
+                    risk = current_price - stop_price
+                    reward = target_price - current_price
+                else:
+                    risk = stop_price - current_price
+                    reward = current_price - target_price
+                if risk > 0:
+                    risk_reward = round(reward / risk, 2)
+
+        if stop_price and target_price:
+            reasoning_chain.append(f"Stop: {stop_price:.2f} | Target: {target_price:.2f}")
+
+        # 9. BUILD TRADE DECISION
+        structure_permits = (direction == "long" and structure_allows_long) or \
+                            (direction == "short" and structure_allows_short) or \
+                            (direction in ["either", "long", "short"] and entry_timing == "wait_setup")
+
+        action = _build_action_string(execute_now, direction, entry_timing, bar_result, blocked_by, session_result)
+
+        rules_applied = []
+        if red_bar_blocks_long:
+            rules_applied.append("RED_BAR_BLOCKS_LONG")
+        if red_bar_exception:
+            rules_applied.append(f"RED_BAR_EXCEPTION:{red_bar_exception}")
+        if ema20_blocks_long:
+            rules_applied.append(f"EMA20_BLOCKS_LONG:{','.join(ema20_block_reasons)}")
+        if not early_session_tradable:
+            rules_applied.append("EARLY_SESSION_VAH_VAL_REQUIRED")
+        if not session_permits:
+            rules_applied.append(f"SESSION_BLOCK:{session_result.session_phase.value}")
+        if session_result.signal_modified:
+            rules_applied.append(f"SIGNAL_MODIFIED:{session_result.modification_reason}")
 
         trade_decision = TradeDecision(
             structure_permits=structure_permits,
@@ -2292,16 +2422,20 @@ class IntegratedAnalyzer:
             session_block_reason=session_block_reason,
             direction=direction,
             entry_timing=entry_timing,
-            execute_now=execute_now,
+            action=action,
+            structure_decision=f"Longs: {'✓' if structure.can_trade_long else '✗'} | Shorts: {'✓' if structure.can_trade_short else '✗'}",
+            session_decision=f"Phase: {session_result.session_phase.value} | Style: {session_result.recommended_style.value}",
+            bar_decision=f"Setup: {bar_result.setup.value} | Signal: {session_result.adjusted_signal.value}",
             trigger_price=bar_result.trigger_price,
-            stop_price=bar_result.stop_price or stop_target["stop_price"],
-            target_price=stop_target["target_price"],
+            rules_applied=rules_applied,
+            blocked_by=blocked_by,
+            exception_applied=red_bar_exception,
+            reasoning_chain=reasoning_chain,
+            stop_price=stop_price,
+            target_price=target_price,
             stop_barrier=stop_target["stop_barrier"],
             target_barrier=stop_target["target_barrier"],
-            risk_reward=stop_target["risk_reward"],
-            blocked_by=blocked_by,
-            reasoning_chain=reasoning_chain,
-            # Bar analysis
+            risk_reward=risk_reward,
             setup=bar_result.setup,
             setup_quality=bar_result.setup_quality,
             adjusted_quality=session_result.adjusted_quality,
@@ -2310,33 +2444,107 @@ class IntegratedAnalyzer:
             is_extended=bar_result.is_extended,
             at_support=bar_result.at_support,
             at_resistance=bar_result.at_resistance,
-            # Session - USE session_ctx values!
-            ib_high=ib_high,
-            ib_low=ib_low,
-            ib_complete=ib_complete,
+            ib_high=session_result.ib_high,
+            ib_low=session_result.ib_low,
+            ib_complete=session_result.ib_complete,
             ib_extension=session_result.current_ib_extension,
             range_spent_pct=session_result.range_spent_pct,
-            # Enhanced
             impulse_analysis=bar_result.impulse_analysis,
             volume_analysis=bar_result.volume_analysis,
             location_analysis=bar_result.location_analysis,
             two_bar_pattern=bar_result.two_bar_pattern,
             phase_style=session_result.recommended_style,
-            position_size_mult=session_result.position_size_mult,
+            position_size_mult=session_result.position_size_mult
         )
 
-        # ===== 11. RETURN COMPREHENSIVE RESULT =====
+        # 10. BUILD COMPREHENSIVE RESULT DICT
         return {
             "bars_analyzed": num_bars,
+            "early_session": is_early,
             "structure": structure,
-            "session_context": session_ctx,  # NOW INCLUDED!
-            "session_result": session_result,
+            "ema39": structure.ema39,
+            "ema39_slope": structure.zone_analysis.ema39_slope,
+            "ema39_slope_bias": structure.zone_analysis.ema39_slope_bias,
+            "upper_band": structure.upper_band,
+            "lower_band": structure.lower_band,
+            "zone": structure.zone_analysis.zone.value,
+            "zone_description": structure.zone_analysis.zone_description,
+            "zone_favors": structure.zone_analysis.zone_favors,
+            "structure_allows_long": structure.can_trade_long,
+            "structure_allows_short": structure.can_trade_short,
+            "can_trade_long": structure_allows_long,
+            "can_trade_short": structure_allows_short,
+            "preferred_direction": structure.preferred_direction,
+            "structure_narrative": structure.structure_narrative,
+            "structure_guidance": structure.action_guidance,
+            "session_phase": session_result.session_phase.value,
+            "session_style": session_result.recommended_style.value,
+            "session_permits": session_permits,
+            "session_block_reason": session_block_reason,
+            "ib_high": session_result.ib_high,
+            "ib_low": session_result.ib_low,
+            "ib_complete": session_result.ib_complete,
+            "ib_extension": session_result.current_ib_extension,
+            "range_spent_pct": session_result.range_spent_pct,
+            "position_size_mult": session_result.position_size_mult,
+            "signal_modified": session_result.signal_modified,
+            "modification_reason": session_result.modification_reason,
+            "vah_broken": vah_broken,
+            "val_broken": val_broken,
+            "early_session_tradable": early_session_tradable,
+            "gap_type": structure.open_analysis.gap_type.value if structure.open_analysis else "none",
+            "gap_size": structure.open_analysis.gap_size if structure.open_analysis else 0,
+            "gap_size_atr": structure.open_analysis.gap_size_atr if structure.open_analysis else 0,
+            "open_vs_ema": structure.open_analysis.open_vs_ema39 if structure.open_analysis else "unknown",
+            "open_bias": structure.open_analysis.open_bias if structure.open_analysis else "neutral",
+            "bar_type": bar_result.bar_type.value,
+            "trend": bar_result.trend.value,
+            "setup": bar_result.setup.value,
+            "setup_quality": bar_result.setup_quality,
+            "adjusted_quality": session_result.adjusted_quality,
+            "bar_signal": bar_result.signal.value,
+            "adjusted_signal": session_result.adjusted_signal.value,
+            "bar_entry_now": bar_result.entry_now,
+            "is_extended": bar_result.is_extended,
+            "at_support": bar_result.at_support,
+            "at_resistance": bar_result.at_resistance,
+            "at_vwap": bar_result.at_vwap,
+            "consecutive_bull": bar_result.consecutive_bull,
+            "consecutive_bear": bar_result.consecutive_bear,
+            "signal_reason": bar_result.signal_reason,
+            "impulse_analysis": bar_result.impulse_analysis,
+            "volume_analysis": bar_result.volume_analysis,
+            "location_analysis": bar_result.location_analysis,
+            "two_bar_pattern": bar_result.two_bar_pattern,
+            "consolidation": bar_result.consolidation,
+            "consolidation_state": bar_result.consolidation.state.value if bar_result.consolidation else "none",
             "trade_decision": trade_decision,
             "execute_now": trade_decision.execute_now,
-            "direction": direction,
-            "entry_timing": entry_timing,
-            "blocked_by": blocked_by,
-            # ... rest of fields ...
+            "direction": trade_decision.direction,
+            "entry_timing": trade_decision.entry_timing,
+            "action": trade_decision.action,
+            "trigger_price": trade_decision.trigger_price,
+            "stop_price": trade_decision.stop_price,
+            "target_price": trade_decision.target_price,
+            "long_targets": stop_target.get("long_targets", []),
+            "short_targets": stop_target.get("short_targets", []),
+            "risk_reward": trade_decision.risk_reward,
+            "blocked_by": trade_decision.blocked_by,
+            "red_bar_blocks_long": red_bar_blocks_long,
+            "red_bar_exception": red_bar_exception,
+            "ema20_blocks_long": ema20_blocks_long,
+            "daily_ema20": daily_ema20,
+            "candle_ema20": candle_ema20,
+            "rules_applied": rules_applied,
+            "reasoning_chain": reasoning_chain,
+            "barriers": [str(b) for b in structure.barrier_analysis.barriers[:15]],
+            "active_resistance": [str(b) for b in structure.barrier_analysis.active_resistance],
+            "active_support": [str(b) for b in structure.barrier_analysis.active_support],
+            "nearest_resistance": str(
+                structure.barrier_analysis.nearest_resistance) if structure.barrier_analysis.nearest_resistance else None,
+            "nearest_support": str(
+                structure.barrier_analysis.nearest_support) if structure.barrier_analysis.nearest_support else None,
+            # "session_result": session_result,
         }
 
     def _empty_result(self, reason: str) -> Dict:
