@@ -58,6 +58,7 @@ class TradePosition:
     exit_reason: Optional[ExitReason] = None
     pnl: float = 0.0
     initial_stop_loss: Optional[float] = None
+    use_ghost_url: Optional[bool] = False
     report_bag: dict = field(default_factory=dict)
     current_price: float = 0.0
     highest_price: float = 0.0

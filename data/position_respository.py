@@ -73,8 +73,8 @@ class TradePositionRepository:
         try:
             self._pool = await asyncpg.create_pool(
                 self.connection_string,
-                min_size=20,
-                max_size=50,
+                min_size=15,
+                max_size=40,
                 command_timeout=30
             )
             await self._setup_database()
@@ -169,8 +169,10 @@ class TradePositionRepository:
                 "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS moved_to_breakeven BOOLEAN NOT NULL DEFAULT FALSE",
                 "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS last_trail_update_ts TIMESTAMP WITH TIME ZONE",
                 "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS actual_stop_loss DECIMAL(10,4)",
-                "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS initial_quantity INTEGER"
+                "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS initial_quantity INTEGER",
+                "ALTER TABLE trade_positions ADD COLUMN IF NOT EXISTS use_ghost_url BOOLEAN NOT NULL DEFAULT FALSE"
             ]:
+
                 try:
                     await conn.execute(alter_sql)
                 except Exception as e:
@@ -265,7 +267,8 @@ class TradePositionRepository:
             moved_to_breakeven=bool(row.get('moved_to_breakeven', False)),
             last_trail_update_ts=row.get('last_trail_update_ts'),
             actual_stop_loss=float(row['actual_stop_loss']) if row.get('actual_stop_loss') is not None else None,
-            initial_quantity=row.get('initial_quantity')
+            initial_quantity=row.get('initial_quantity'),
+            use_ghost_url=bool(row.get('use_ghost_url', False)),
         )
         pos.initial_risk_amount = pos.initial_risk_per_share * pos.quantity if pos.initial_risk_per_share else None
         if pos.initial_quantity is None or pos.initial_quantity <= 0:
@@ -319,40 +322,43 @@ class TradePositionRepository:
             cleaned_report_bag = self.clean_report_bag(position.report_bag)
             async with self._get_connection() as conn:
                 result = await conn.fetchrow('''
-                    INSERT INTO trade_positions (
-                        symbol, entry_price, quantity, direction, entry_time, request_id,
-                        stop_loss, target, is_active, exit_price, exit_time, exit_reason, pnl,
-                        initial_stop_loss, initial_risk_per_share, partial_taken_r1_2, moved_to_breakeven, last_trail_update_ts, report_bag,
-                        actual_stop_loss, initial_quantity
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6,
-                        $7, $8, $9, $10, $11, $12, $13,
-                        $14, $15, $16, $17, $18, $19,
-                        $20, $21
-                    ) RETURNING id
-                ''',
-                position.symbol.upper().strip(),
-                position.entry_price,
-                position.quantity,
-                position.direction.value,
-                position.entry_time,
-                position.request_id,
-                position.stop_loss,
-                position.target,
-                position.is_active,
-                position.exit_price,
-                position.exit_time,
-                position.exit_reason.value if position.exit_reason else None,
-                position.pnl,
-                position.initial_stop_loss,
-                position.initial_risk_per_share,
-                position.partial_taken_r1_2,
-                position.moved_to_breakeven,
-                position.last_trail_update_ts,
-                json.dumps(cleaned_report_bag),
-                position.actual_stop_loss,
-                position.initial_quantity
-                )
+                                             INSERT INTO trade_positions (symbol, entry_price, quantity, direction,
+                                                                          entry_time, request_id,
+                                                                          stop_loss, target, is_active, exit_price,
+                                                                          exit_time, exit_reason, pnl,
+                                                                          initial_stop_loss, initial_risk_per_share,
+                                                                          partial_taken_r1_2, moved_to_breakeven,
+                                                                          last_trail_update_ts, report_bag,
+                                                                          actual_stop_loss, initial_quantity,
+                                                                          use_ghost_url)
+                                             VALUES ($1, $2, $3, $4, $5, $6,
+                                                     $7, $8, $9, $10, $11, $12, $13,
+                                                     $14, $15, $16, $17, $18, $19,
+                                                     $20, $21, $22) RETURNING id
+                                             ''',
+                                             position.symbol.upper().strip(),
+                                             position.entry_price,
+                                             position.quantity,
+                                             position.direction.value,
+                                             position.entry_time,
+                                             position.request_id,
+                                             position.stop_loss,
+                                             position.target,
+                                             position.is_active,
+                                             position.exit_price,
+                                             position.exit_time,
+                                             position.exit_reason.value if position.exit_reason else None,
+                                             position.pnl,
+                                             position.initial_stop_loss,
+                                             position.initial_risk_per_share,
+                                             position.partial_taken_r1_2,
+                                             position.moved_to_breakeven,
+                                             position.last_trail_update_ts,
+                                             json.dumps(cleaned_report_bag),
+                                             position.actual_stop_loss,
+                                             position.initial_quantity,
+                                             position.use_ghost_url,
+                                             )
                 position_id = result['id']
                 self.logger.info(
                     f"Added position {position_id} for {position.symbol} (request_id: {position.request_id})")
@@ -372,38 +378,55 @@ class TradePositionRepository:
             cleaned_report_bag = self.clean_report_bag(position.report_bag)
             async with self._get_connection() as conn:
                 result = await conn.execute('''
-                    UPDATE trade_positions SET
-                        symbol = $1, entry_price = $2, quantity = $3, direction = $4, entry_time = $5,
-                        request_id = $6, stop_loss = $7, target = $8, is_active = $9, exit_price = $10,
-                        exit_time = $11, exit_reason = $12, pnl = $13,
-                        initial_stop_loss = $14, initial_risk_per_share = $15,
-                        partial_taken_r1_2 = $16, moved_to_breakeven = $17, last_trail_update_ts = $18,
-                        report_bag = $19, actual_stop_loss = $20, initial_quantity = $21
-                    WHERE id = $22
-                ''',
-                position.symbol.upper().strip(),
-                position.entry_price,
-                position.quantity,
-                position.direction.value,
-                position.entry_time,
-                position.request_id,
-                position.stop_loss,
-                position.target,
-                position.is_active,
-                position.exit_price,
-                position.exit_time,
-                position.exit_reason.value if position.exit_reason else None,
-                position.pnl,
-                position.initial_stop_loss,
-                position.initial_risk_per_share,
-                position.partial_taken_r1_2,
-                position.moved_to_breakeven,
-                position.last_trail_update_ts,
-                json.dumps(cleaned_report_bag),
-                position.actual_stop_loss,
-                position.initial_quantity,
-                position_id
-                )
+                                            UPDATE trade_positions
+                                            SET symbol                 = $1,
+                                                entry_price            = $2,
+                                                quantity               = $3,
+                                                direction              = $4,
+                                                entry_time             = $5,
+                                                request_id             = $6,
+                                                stop_loss              = $7,
+                                                target                 = $8,
+                                                is_active              = $9,
+                                                exit_price             = $10,
+                                                exit_time              = $11,
+                                                exit_reason            = $12,
+                                                pnl                    = $13,
+                                                initial_stop_loss      = $14,
+                                                initial_risk_per_share = $15,
+                                                partial_taken_r1_2     = $16,
+                                                moved_to_breakeven     = $17,
+                                                last_trail_update_ts   = $18,
+                                                report_bag             = $19,
+                                                actual_stop_loss       = $20,
+                                                initial_quantity       = $21,
+                                                use_ghost_url          = $22
+                                            WHERE id = $23
+                                            ''',
+                                            position.symbol.upper().strip(),
+                                            position.entry_price,
+                                            position.quantity,
+                                            position.direction.value,
+                                            position.entry_time,
+                                            position.request_id,
+                                            position.stop_loss,
+                                            position.target,
+                                            position.is_active,
+                                            position.exit_price,
+                                            position.exit_time,
+                                            position.exit_reason.value if position.exit_reason else None,
+                                            position.pnl,
+                                            position.initial_stop_loss,
+                                            position.initial_risk_per_share,
+                                            position.partial_taken_r1_2,
+                                            position.moved_to_breakeven,
+                                            position.last_trail_update_ts,
+                                            json.dumps(cleaned_report_bag),
+                                            position.actual_stop_loss,
+                                            position.initial_quantity,
+                                            position.use_ghost_url,
+                                            position_id
+                                            )
                 updated = result == "UPDATE 1"
                 if updated:
                     self.logger.info(f"Updated position with ID: {position_id}")
@@ -425,37 +448,53 @@ class TradePositionRepository:
             cleaned_report_bag = self.clean_report_bag(position.report_bag)
             async with self._get_connection() as conn:
                 result = await conn.execute('''
-                    UPDATE trade_positions SET
-                        symbol = $1, entry_price = $2, quantity = $3, direction = $4, entry_time = $5,
-                        stop_loss = $6, target = $7, is_active = $8, exit_price = $9, exit_time = $10,
-                        exit_reason = $11, pnl = $12,
-                        initial_stop_loss = $13, initial_risk_per_share = $14,
-                        partial_taken_r1_2 = $15, moved_to_breakeven = $16, last_trail_update_ts = $17,
-                        report_bag = $18, actual_stop_loss = $19, initial_quantity = $20
-                    WHERE request_id = $21
-                ''',
-                position.symbol.upper().strip(),
-                position.entry_price,
-                position.quantity,
-                position.direction.value,
-                position.entry_time,
-                position.stop_loss,
-                position.target,
-                position.is_active,
-                position.exit_price,
-                position.exit_time,
-                position.exit_reason.value if position.exit_reason else None,
-                position.pnl,
-                position.initial_stop_loss,
-                position.initial_risk_per_share,
-                position.partial_taken_r1_2,
-                position.moved_to_breakeven,
-                position.last_trail_update_ts,
-                json.dumps(cleaned_report_bag),
-                position.actual_stop_loss,
-                position.initial_quantity,
-                request_id
-                )
+                                            UPDATE trade_positions
+                                            SET symbol                 = $1,
+                                                entry_price            = $2,
+                                                quantity               = $3,
+                                                direction              = $4,
+                                                entry_time             = $5,
+                                                stop_loss              = $6,
+                                                target                 = $7,
+                                                is_active              = $8,
+                                                exit_price             = $9,
+                                                exit_time              = $10,
+                                                exit_reason            = $11,
+                                                pnl                    = $12,
+                                                initial_stop_loss      = $13,
+                                                initial_risk_per_share = $14,
+                                                partial_taken_r1_2     = $15,
+                                                moved_to_breakeven     = $16,
+                                                last_trail_update_ts   = $17,
+                                                report_bag             = $18,
+                                                actual_stop_loss       = $19,
+                                                initial_quantity       = $20,
+                                                use_ghost_url          = $21
+                                            WHERE request_id = $22
+                                            ''',
+                                            position.symbol.upper().strip(),
+                                            position.entry_price,
+                                            position.quantity,
+                                            position.direction.value,
+                                            position.entry_time,
+                                            position.stop_loss,
+                                            position.target,
+                                            position.is_active,
+                                            position.exit_price,
+                                            position.exit_time,
+                                            position.exit_reason.value if position.exit_reason else None,
+                                            position.pnl,
+                                            position.initial_stop_loss,
+                                            position.initial_risk_per_share,
+                                            position.partial_taken_r1_2,
+                                            position.moved_to_breakeven,
+                                            position.last_trail_update_ts,
+                                            json.dumps(cleaned_report_bag),
+                                            position.actual_stop_loss,
+                                            position.initial_quantity,
+                                            position.use_ghost_url,
+                                            request_id
+                                            )
                 updated = result == "UPDATE 1"
                 if updated:
                     self.logger.info(f"Updated position with request_id: {request_id}")
@@ -465,7 +504,6 @@ class TradePositionRepository:
         except Exception as e:
             self.logger.error(f"Failed to update position by request_id {request_id}: {e}")
             raise TradePositionRepositoryError(f"Failed to update position: {e}") from e
-
     async def close_position_by_id(self, position_id: int, exit_price: float, exit_reason: ExitReason, pnl: float) -> bool:
         try:
             if exit_price <= 0:

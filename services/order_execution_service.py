@@ -4,12 +4,13 @@ from typing import Optional
 import asyncio
 import aiohttp
 from config.settings import (
-    EXECUTION_TOLERANCE
+    EXECUTION_TOLERANCE, GHOST_URL
 )
 
 class OrderExecutionService:
     def __init__(self, webhook_url: str, client: Optional[httpx.AsyncClient] = None):
         self.webhook_url = webhook_url
+        self.ghost_url = GHOST_URL
         self._external_client = client is not None
         self.client = client or httpx.AsyncClient()
 
@@ -27,7 +28,7 @@ class OrderExecutionService:
         except Exception:
             pass
 
-    async def buy(self, symbol: str, quantity: int, close_price:float, stop_price: float, take_profit: float):
+    async def buy(self, symbol: str, quantity: int, close_price:float, stop_price: float, take_profit: float, use_ghost_url: bool = False) -> dict:
         """Send buy order webhook"""
         payload = {
             "ticker": symbol,
@@ -42,7 +43,8 @@ class OrderExecutionService:
         }
 
         try:
-            response = await self.client.post(self.webhook_url, json=payload)
+            url = self.ghost_url if use_ghost_url else self.webhook_url
+            response = await self.client.post(url, json=payload)
             response.raise_for_status()
 
             result = response.json()
@@ -65,10 +67,10 @@ class OrderExecutionService:
                 'quantity': quantity
             }
 
-    async def cancel_and_sell(self, symbol: str, limit_price: float, quantity: int) -> dict:
+    async def cancel_and_sell(self, symbol: str, limit_price: float, quantity: int, use_ghost_url:bool = False) -> dict:
         """Cancel any open order for symbol, then send a sell order."""
         # Step 1: Cancel order
-        cancel_result = await self.cancel_order(symbol)
+        cancel_result = await self.cancel_order(symbol, use_ghost_url)
         if not cancel_result.get('success', False):
             return {
                 'success': False,
@@ -85,7 +87,8 @@ class OrderExecutionService:
             "quantity": quantity
         }
         try:
-            response = await self.client.post(self.webhook_url, json=sell_payload)
+            url = self.ghost_url if use_ghost_url else self.webhook_url
+            response = await self.client.post(url, json=sell_payload)
             response.raise_for_status()
             result = response.json()
             if not result.get('success', True):
@@ -110,15 +113,16 @@ class OrderExecutionService:
                 'quantity': quantity
             }
 
-    async def cancel_order(self, symbol: str) -> dict:
+    async def cancel_order(self, symbol: str, use_ghost_url:bool = False) -> dict:
         """Send cancel order webhook"""
         order_json = {
             "ticker": symbol,
             "action": "cancel"
         }
         try:
+            url = self.ghost_url if use_ghost_url else self.webhook_url
             async with aiohttp.ClientSession() as session:
-                async with session.post(self.webhook_url, json=order_json) as response:
+                async with session.post(url, json=order_json) as response:
                     if response.status != 200:
                         error_text = await response.text()
                         return {
@@ -138,7 +142,7 @@ class OrderExecutionService:
                 'message': f"Cancel order error: {str(e)}",
                 'symbol': symbol
             }
-    async def exit(self, symbol, quote, quantity):
+    async def exit(self, symbol, quote, quantity, use_ghost_url: bool = False) -> dict:
         """Handle EXIT action asynchronously"""
         print(f"EXIT action called: Symbol={symbol}, Quantity={quantity}, Quote={quote}")
 
@@ -160,10 +164,10 @@ class OrderExecutionService:
                 "cancel": True,
                 "test": False
             }
-
+            url = self.ghost_url if use_ghost_url else self.webhook_url
             # Example with error handling:
             async with aiohttp.ClientSession() as session:
-                async with session.post(self.webhook_url, json=order_json) as response:
+                async with session.post(url, json=order_json) as response:
                     if response.status != 200:
                         error_text = await response.text()
                         raise Exception(f"Trading API error {response.status}: {error_text}")

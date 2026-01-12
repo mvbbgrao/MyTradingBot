@@ -1071,7 +1071,8 @@ class TradeMonitor:
                     self.order_service.exit,
                     position.symbol,
                     rounded_exit_price,
-                    position.quantity
+                    position.quantity,
+                    position.use_ghost_url
                 )
             except Exception as e:
                 self.logger.error(f"Failed to execute exit order for {position.symbol}: {e}")
@@ -1304,7 +1305,7 @@ class TradeMonitor:
 
             # execute partial
             exit_px = float(self._round_price(p.current_price))
-            await self._retry_async(self.order_service.cancel_and_sell, p.symbol, exit_px, qty)
+            await self._retry_async(self.order_service.cancel_and_sell, p.symbol, exit_px, qty, p.use_ghost_url)
 
             # reduce position quantity in DB + memory
             # if hasattr(self.position_repo, "reduce_position_quantity"):

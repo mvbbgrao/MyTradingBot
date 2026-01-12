@@ -50,7 +50,7 @@ class ScanReportRepository:
         try:
             self._pool = await asyncpg.create_pool(
                 self.database_url,
-                min_size=1,
+                min_size=3,
                 max_size=10,
                 command_timeout=60
             )

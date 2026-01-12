@@ -1,10 +1,10 @@
 import asyncio
-from typing import List, Callable, Optional, Tuple, Dict
+from typing import List, Callable, Optional, Tuple, Dict, Any
 import logging
 from pathlib import Path
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta, date
+import time
 import json
-
 from data.position_respository import TradePositionRepository
 from data.scan_report_repository import ScanReportRepository
 from services.candle_models import ZigZagSignalType, Candle
@@ -54,7 +54,8 @@ class ScannerService:
         self.scan_report_repository = ScanReportRepository()
         # Session manager for per-symbol state
         self.session_manager = TradingSessionManager()
-
+        self._data_preloaded = False
+        self._preload_date: Optional[str] = None  # Track which day we preloaded
         self.is_running = False
         self.logger.info(f"ScannerService initialized with ticker file: {ticker_file_path}")
 
@@ -108,8 +109,9 @@ class ScannerService:
             self.logger.error(f"Error loading tickers: {e}")
             return []
 
-    async def scan_ticker(self, ticker: str, etf_ofs_results: Dict[str, HybridAnalysisResult] = None):
+    async def scan_ticker(self, ticker: str, etf_ofs_results: Dict[str, HybridAnalysisResult] = None) -> Dict[str, Any]:
         """Scan individual ticker for entry conditions"""
+        report_bag = {}
         try:
             # Get or create session for this ticker
             symbol_agent = self.session_manager.get_agent(ticker)
@@ -118,15 +120,17 @@ class ScannerService:
             if symbol_agent is None:
                 symbol_agent = self.session_manager.spin_agent(symbol=ticker, order_execution_service=self.order_execution_service,
                                                 candlestick_service=self.candlestick_service, position_repository=self.position_repository,
-                                                               scan_report_repository=self.scan_report_repository )
+                                                               )
                 daily_context = self.daily_stats_service.get_daily_stats(ticker)
                 prev_daily_stats = self.daily_stats_service.load_last_n_days(ticker, LAST_TRADING_DAY, 5)
                 symbol_agent = self.session_manager.update_agent(ticker, daily_context, prev_daily_stats )
 
-            await symbol_agent.process(self.trade_config, etf_ofs_results)
+            report_bag = await symbol_agent.process(self.trade_config, etf_ofs_results)
+
 
         except Exception as e:
             self.logger.error(f"Error scanning {ticker}: {e}", exc_info=True)
+        return report_bag
 
     def get_ofs_result(
             self,
@@ -207,92 +211,86 @@ class ScannerService:
 
         tickers = [t for t in tickers if t not in do_not_trade_tickers]
 
+        # ========== ADD PRELOAD HERE ==========
+        all_symbols = list(set(tickers + etf_tickers))
+        await self._preload_all_data(all_symbols)
+        # ======================================
+
         # Build ETF OFS results (fresh each scan, 1-min candles are cached in candlestick service)
         etf_ofs_results = await self._build_etf_ofs_results()
 
         self.logger.info(f"Starting scan for {len(tickers)} tickers")
 
         # Limit concurrent scans to avoid pool exhaustion
-        semaphore = asyncio.Semaphore(15)  # Max 15 concurrent scans
+        semaphore = asyncio.Semaphore(30)  # Max 20 concurrent scans
 
         async def limited_scan(ticker):
             async with semaphore:
                 return await self.scan_ticker(ticker, etf_ofs_results)
 
+        # Start timing before line 225
+        start_time = time.perf_counter()
+
         tasks = [limited_scan(ticker) for ticker in tickers]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Log any exceptions that occurred during scanning
-        exceptions = [r for r in results if isinstance(r, Exception)]
-        if exceptions:
-            self.logger.warning(f"Encountered {len(exceptions)} exceptions during scanning")
-            for exc in exceptions:
-                self.logger.error(f"Scan exception: {exc}")
+        # End timing after line 226
+        elapsed_time = time.perf_counter() - start_time
+        self.logger.info(f"Scan execution completed in {elapsed_time:.2f} seconds ({elapsed_time / 60:.2f} minutes)")
 
-    # async def _build_etf_ofs_results(self) -> Dict[str, HybridAnalysisResult]:
-    #     """
-    #     Build ETF OFS results fresh each scan.
-    #
-    #     - 1-min candles: fresh during first hour, cached or recovered from API after
-    #     - 5min/15min candles: always fresh from API
-    #     - IB candle: cached, or recovered from API if missing
-    #     - OFS: rebuilt each scan with latest data
-    #     """
-    #     # Can't build OFS until IB is complete
-    #     if not self.candlestick_service.is_ib_complete():
-    #         self.logger.info("IB not complete yet, skipping ETF OFS analysis")
-    #         return {}
-    #
-    #     etf_ofs_results: Dict[str, HybridAnalysisResult] = {}
-    #
-    #     for etf in etf_tickers:
-    #         try:
-    #             daily_context = self.daily_stats_service.get_daily_stats(etf)
-    #             if not daily_context:
-    #                 self.logger.warning(f"No daily context for {etf}, skipping OFS")
-    #                 continue
-    #
-    #             # Fresh 5min/15min candles each scan
-    #             candles_15min = await self.candlestick_service.get_combined_bars(etf, daily_context, "15min")
-    #             candles_5min = await self.candlestick_service.get_combined_bars(etf, daily_context, "5min")
-    #
-    #             # 1-min candles: fresh during first hour, cached or recovered from API after
-    #             candles_1min = await self.candlestick_service.get_first_hour_bars(etf)
-    #
-    #             ib_candle = self.candlestick_service.get_ib_candle(etf)
-    #
-    #             if not candles_15min or len(candles_15min) < 2:
-    #                 self.logger.debug(f"Not enough 15min candles for {etf}")
-    #                 continue
-    #
-    #             if not ib_candle:
-    #                 self.logger.debug(f"No IB candle for {etf}")
-    #                 continue
-    #
-    #             # Get previous daily stats for regime analysis
-    #             prev_daily_stats = self.daily_stats_service.load_last_n_days(etf, LAST_TRADING_DAY,  5)
-    #             if not prev_daily_stats:
-    #                 self.logger.debug(f"No previous daily stats for {etf}")
-    #                 continue
-    #
-    #             result = self.get_ofs_result(
-    #                 ticker=etf,
-    #                 candles_15min=candles_15min,
-    #                 candles_1min=candles_1min if candles_1min else [],
-    #                 candles_5min=candles_5min if candles_5min else [],
-    #                 ib_candle=ib_candle,
-    #                 prev_list_of_daily_stats=prev_daily_stats,
-    #                 use_etf_config=True
-    #             )
-    #             etf_ofs_results[etf] = result
-    #             self.logger.debug(
-    #                 f"OFS result for {etf}: direction={result.decision.direction if result.decision else 'N/A'}")
-    #
-    #         except Exception as e:
-    #             self.logger.error(f"Error getting OFS result for {etf}: {e}", exc_info=True)
-    #
-    #     self.logger.info(f"Built OFS results for {len(etf_ofs_results)} ETFs")
-    #     return etf_ofs_results
+        # Save all successful scan reports
+        for ticker, result in zip(tickers, results):
+            if isinstance(result, Exception):
+                self.logger.error(f"Scan exception for {ticker}: {result}")
+            elif result:
+                await self.scan_report_repository.add_scan_report(ticker, result)
+
+        self.logger.info(f"Saved {sum(1 for r in results if r and not isinstance(r, Exception))} scan reports")
+
+    async def _preload_all_data(self, symbols: List[str]):
+        """Preload all DB data - skips if already done today."""
+        from datetime import date
+        today = date.today().isoformat()
+
+        if self._data_preloaded and self._preload_date == today:
+            self.logger.debug("Data already preloaded, skipping")
+            return
+
+        if self._preload_date != today:
+            self.candlestick_service.clear_db_bars_cache()
+            self._data_preloaded = False
+
+        start = time.perf_counter()
+
+        def _bulk_load_all():
+            """Runs entirely in background thread."""
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _load_single(symbol: str) -> bool:
+                try:
+                    self.daily_stats_service.get_daily_stats(symbol)
+                    self.daily_stats_service.load_last_n_days(symbol, LAST_TRADING_DAY, 5)
+                    self.candlestick_service.get_database_bars(symbol, "15min", 100)
+                    self.candlestick_service.get_database_bars(symbol, "5min", 100)
+                    self.candlestick_service.get_rvol_baselines(symbol, "15min")
+                    self.candlestick_service.get_rvol_baselines(symbol, "5min")
+                    return True
+                except Exception:
+                    return False
+
+            with ThreadPoolExecutor(max_workers=10) as executor:
+                return list(executor.map(_load_single, symbols))
+
+        loop = asyncio.get_event_loop()
+        results = await loop.run_in_executor(None, _bulk_load_all)
+
+        loaded = sum(results)
+        elapsed = time.perf_counter() - start
+        self.logger.info(f"Preloaded data for {loaded}/{len(symbols)} symbols in {elapsed:.2f}s")
+
+        self._data_preloaded = True
+        self._preload_date = today
+
     async def _build_etf_ofs_results(self) -> Dict[str, HybridAnalysisResult]:
         if not self.candlestick_service.is_ib_complete():
             self.logger.info("IB not complete yet, skipping ETF OFS analysis")

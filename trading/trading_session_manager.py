@@ -17,9 +17,8 @@ from datetime import datetime, date, time
 from typing import Dict, List, Optional, Any
 import logging
 import asyncio
-from enum import Enum
-from pathlib import Path
 import pytz
+
 from services.daily_stats_service import DailyStats
 from data.scan_report_repository import ScanReportRepository
 from services.candle_models import ZigZagSignalType, Candle
@@ -69,7 +68,7 @@ class SymbolAgent:
     """
 
     def __init__(self, symbol: str, session_date: date, order_execution_service: OrderExecutionService = None,
-                 candlestick_service: CandleStickBarService = None, position_repository:TradePositionRepository = None,  scan_report_repository: ScanReportRepository = None):
+                 candlestick_service: CandleStickBarService = None, position_repository:TradePositionRepository = None):
         self.symbol = symbol
         self.etf = None
         self.date = session_date
@@ -84,11 +83,10 @@ class SymbolAgent:
         self.bar_idx_5min = 0
         self.bar_idx_15min = 0
 
-
+        self.last_scan_time: Optional[datetime] = None
         self.candlestick_service = candlestick_service
         self.order_execution_service = order_execution_service
         self.position_repository = position_repository
-        self.scan_report_repository = scan_report_repository
         self._ib_analyzer = IBAnalyzer()
         self.ib_analysis: Optional[IBAnalysis] = None
         self.cd_tracker = CDTracker()
@@ -175,21 +173,9 @@ class SymbolAgent:
         if ib_analysis is None:
             return None
 
-        bias = getattr(ib_analysis, 'bias', None)
-        classification = getattr(ib_analysis, 'classification', None)
+        return ib_analysis.to_dict()
 
-        return {
-            "bias": bias.value if hasattr(bias, 'value') else str(bias) if bias else None,
-            "classification": classification.value if hasattr(classification, 'value') else str(
-                classification) if classification else None,
-            "ib_high": getattr(ib_analysis, 'ib_high', None),
-            "ib_low": getattr(ib_analysis, 'ib_low', None),
-            "ib_range": getattr(ib_analysis, 'ib_range', None),
-            "ib_range_pct": getattr(ib_analysis, 'ib_range_pct', None),
-            "extension_target_up": getattr(ib_analysis, 'extension_target_up', None),
-            "extension_target_down": getattr(ib_analysis, 'extension_target_down', None),
-            "quality_score": getattr(ib_analysis, 'quality_score', None),
-        }
+
 
     def _serialize_ofs_decision(self, decision: OFSDecision) -> Dict[str, Any]:
         """Serialize OFSDecision to dictionary for report_bag"""
@@ -201,8 +187,7 @@ class SymbolAgent:
             "flow_direction": decision.flow_direction,
             "flow_energy": decision.flow_energy,
             "exhaustion_score": decision.exhaustion_score,
-            "confidence": decision.confidence,
-            "reason": getattr(decision, 'reason', None),
+            "confidence": decision.confidence
         }
 
     def _serialize_trade_decision(self, decision: TradeDecision) -> Dict[str, Any]:
@@ -236,9 +221,16 @@ class SymbolAgent:
             "delta": getattr(candle, 'delta', None),
         }
 
-    async def process(self, trade_config:TradeConfig,  etf_ofs_results: Dict[str, HybridAnalysisResult]) -> None:
+    async def process(self, trade_config:TradeConfig,  etf_ofs_results: Dict[str, HybridAnalysisResult]) -> Dict[str, Any]:
         # Initialize comprehensive report_bag
         report_bag = self._initialize_report_bag()
+
+        if self.daily_stats is None:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = "Daily stats not initialized"
+            # if self.record_scan:
+            #     await self._save_scan_report(report_bag)
+            return report_bag
         if not self._repo_initialized:
             await self.initialize()
         self.trade_config = trade_config
@@ -255,9 +247,9 @@ class SymbolAgent:
         if not candles_5min or not candles_15min:
             report_bag["outcome"]["action"] = "skipped"
             report_bag["outcome"]["skip_reason"] = "Insufficient candle data"
-            if self.record_scan:
-                await self._save_scan_report(report_bag)
-            return
+            # if self.record_scan:
+            #     await self._save_scan_report(report_bag)
+            return report_bag
         candle_enricher = CandleEnricher()
         candle_enricher.enrich_all_sessions(candles_5min, include_eth=False)
         current_5min_candle = candles_5min[-1]
@@ -281,31 +273,32 @@ class SymbolAgent:
         report_bag["candles"]["today_15min_count"] = len(today_15min_candles)
 
         # ========== 3. Enrich candles and update CD trackers ==========
-        if not self.cd_tracker.initialized :
-            for candle in today_5min_candles:
+        if not self.cd_tracker.initialized:
+            for candle in today_5min_candles[:-1]:  # Exclude last
                 self.cd_tracker.update(candle)
             self.cd_tracker.initialized = True
-        else:
-            self.cd_tracker.update(current_5min_candle)
+        self.cd_tracker.update(current_5min_candle)  # Always update current
 
         report_bag["cd_state"]["5min"] = self._serialize_cd_state(self.cd_tracker.get_state())
 
         if len(today_5min_candles) % 3 == 0:
             if not self.cd_tracker_15min.initialized:
-                for candle in today_15min_candles:
+                for candle in today_15min_candles[:-1]:  # Exclude last
                     self.cd_tracker_15min.update(candle)
                 self.cd_tracker_15min.initialized = True
-            else:
-                self.cd_tracker_15min.update(current_15min_candle)
+            self.cd_tracker_15min.update(current_15min_candle)  # Always update current
             report_bag["cd_state"]["15min"] = self._serialize_cd_state(self.cd_tracker_15min.get_state())
 
         # ========== 4. Early exit if position active ==========
         if self.has_active_position:
             report_bag["outcome"]["action"] = "position_active"
             report_bag["outcome"]["skip_reason"] = "Active position exists"
-            if self.record_scan:
-                await self._save_scan_report(report_bag)
-            return
+            report_bag["msc"]["setup"] = "position_active"
+            report_bag["msc"]["adjusted_signal"] = "none"
+            report_bag["trade_gate"]["execute"] = False
+            # if self.record_scan:
+            #     await self._save_scan_report(report_bag)
+            return report_bag
 
         # ========== 5. Get IB data ==========
         # candles_1min = await self.candlestick_service.get_first_hour_bars(self.symbol)
@@ -313,14 +306,91 @@ class SymbolAgent:
             self.ib_candle = today_15min_candles[0] if len(today_15min_candles) > 0 else None
         if self.ib_analysis is None and self.ib_candle is not None:
             self.ib_analysis = self._ib_analyzer.analyze(self.ib_candle, candles_1min[:15], today_5min_candles[:3])
+        if self.ib_candle is None:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = "No IB candle available"
+            # if self.record_scan:
+            #     await self._save_scan_report(report_bag)
+            return report_bag
         profile_result = analyze_profile_width(self.daily_stats)
-        if profile_result.width in (ProfileWidth.WIDE, ProfileWidth.VERY_WIDE) and self.ib_candle.close < self.daily_stats.poc:
-            return
+
+        report_bag["profile"] = {
+            "width": profile_result.width.value if hasattr(profile_result.width, 'value') else str(
+                profile_result.width),
+            "poc": self.daily_stats.poc,
+            "close_vs_poc": "below" if self.ib_candle.close < self.daily_stats.poc else "above",
+        }
+
+        if profile_result.width in (ProfileWidth.WIDE,
+                                    ProfileWidth.VERY_WIDE) and self.ib_candle.close < self.daily_stats.poc:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = (
+                f"Profile width filter: {profile_result.width.value} profile with price below POC"
+            )
+            # if self.record_scan:
+            #     await self._save_scan_report(report_bag)
+            return report_bag
 
         report_bag["candles"]["ib_candle"] = self._serialize_candle(self.ib_candle)
         report_bag["ib_analysis"] = self._serialize_ib_analysis(self.ib_analysis)
 
-        # ========== 6. Check pending setups ==========
+        # ========== 6. Get ETF OFS results ==========
+        etf_ofs_result = etf_ofs_results.get(self.etf)
+        if etf_ofs_result is None:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = f"No ETF OFS result for {self.etf}"
+            # if self.record_scan:
+            #     await self._save_scan_report(report_bag)
+            return report_bag
+        etf_ofa_decision: OFSDecision = etf_ofs_result.decision
+        etf_ofs_score = etf_ofs_result.score
+
+        report_bag["b_ofs"]["etf"]["decision"] = self._serialize_ofs_decision(etf_ofa_decision)
+        report_bag["b_ofs"]["etf"]["net_score"] = etf_ofs_score.net_score
+
+        # ========== 7. Get Stock OFS results ==========
+
+        if not self.prev_daily_stats:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = "No previous daily stats available"
+            # if self.record_scan:
+            #     await self._save_scan_report(report_bag)
+            return report_bag
+        stk_ofs_result = await asyncio.to_thread(
+            self.get_ofs_result,
+            self.symbol, candles_15min, candles_1min, candles_5min, self.ib_candle,
+            self.prev_daily_stats, True
+        )
+        stk_ofa_decision: OFSDecision = stk_ofs_result.decision
+        stk_ofs_score = stk_ofs_result.score
+
+        report_bag["b_ofs"]["stock"]["decision"] = self._serialize_ofs_decision(stk_ofa_decision)
+        report_bag["b_ofs"]["stock"]["net_score"] = stk_ofs_score.net_score
+
+        # ========== 8. Global bias filter ==========
+        global_bias_filter = GlobalBiasFilter(
+            flow_energy_min=20.0,
+            net_score_min=4.0,
+            exhaustion_max=50.0,
+            confidence_min=50.0,
+            fade_exhaustion_min=60.0
+        )
+
+        etf_signal = {
+            'flow_direction': etf_ofa_decision.flow_direction,
+            'flow_energy': etf_ofa_decision.flow_energy,
+            'net_score': etf_ofs_score.net_score,
+            'exhaustion_score': etf_ofa_decision.exhaustion_score,
+            'confidence': etf_ofa_decision.confidence,
+        }
+        global_bias = global_bias_filter.check_etf_bias(etf_signal)
+
+        report_bag["global_bias"]["etf_signal"] = etf_signal
+        report_bag["global_bias"]["allow_long"] = global_bias.allow_long
+        report_bag["global_bias"]["allow_fade_short"] = global_bias.allow_fade_short
+        report_bag["global_bias"]["filter_reason"] = getattr(global_bias, 'reason', None)
+
+        # ========== 9. Check pending setups ==========
         # report_bag["pending_setups"]["active_count"] = len(self.pending_tracker.pending_setups)
 
         triggers = self.pending_tracker.process_bar(
@@ -342,7 +412,6 @@ class SymbolAgent:
                 "stop_price": setup.stop_price,
                 "target_price": setup.target_price,
                 "setup_quality": setup.setup_quality,
-                # "bars_since_setup": self.bar_idx_5min - setup.bar_idx,
             }
 
             # Check target validity
@@ -368,69 +437,30 @@ class SymbolAgent:
 
                 if cd_gate_result.passed and current_5min_candle.range_vs_atr < 2:
                     report_bag["pending_setups"]["trigger_outcome"] = "executed"
+                    report_bag["session"]["timeframe_used"] = "5min"
+                    report_bag["msc"]["setup"] = setup.setup_type
+                    report_bag["msc"]["adjusted_signal"] = "pending_trigger"
+                    report_bag["trade_gate"]["execute"] = True
                     await self._create_entry_from_trigger(trigger, current_5min_candle, target, report_bag)
-                    if self.record_scan:
-                        await self._save_scan_report(report_bag)
-                    return
+                    # if self.record_scan:
+                    #     await self._save_scan_report(report_bag)
+                    return report_bag
                 else:
                     self.pending_tracker.cancel_all()
                     report_bag["pending_setups"]["trigger_outcome"] = "cd_gate_failed"
                     report_bag["outcome"]["action"] = "skipped"
                     report_bag["outcome"]["skip_reason"] = f"CD gate failed: {getattr(cd_gate_result, 'reason', 'unknown')}"
 
-        # ========== 7. Check timeframe skip condition ==========
+        # ========== 10. Check timeframe skip condition ==========
         if len(today_15min_candles) >= 6 and len(today_5min_candles) % 3 != 0:
             report_bag["outcome"]["action"] = "skipped"
             report_bag["outcome"]["skip_reason"] = "Not on 15min boundary (post first hour)"
-            if self.record_scan:
-                await self._save_scan_report(report_bag)
-            return
-
-        # ========== 8. Get ETF OFS results ==========
-        etf_ofs_result = etf_ofs_results.get(self.etf)
-        if etf_ofs_result is None:
-            report_bag["outcome"]["action"] = "skipped"
-            report_bag["outcome"]["skip_reason"] = f"No ETF OFS result for {self.etf}"
-            if self.record_scan:
-                await self._save_scan_report(report_bag)
-            return
-        etf_ofa_decision: OFSDecision = etf_ofs_result.decision
-        etf_ofs_score = etf_ofs_result.score
-
-        report_bag["ofs"]["etf"]["decision"] = self._serialize_ofs_decision(etf_ofa_decision)
-        report_bag["ofs"]["etf"]["net_score"] = etf_ofs_score.net_score
-
-        # ========== 9. Get Stock OFS results ==========
-        stk_ofs_result = self.get_ofs_result(self.symbol, candles_15min, candles_1min, candles_5min, self.ib_candle,
-                                             self.prev_daily_stats, True)
-        stk_ofa_decision: OFSDecision = stk_ofs_result.decision
-        stk_ofs_score = stk_ofs_result.score
-
-        report_bag["ofs"]["stock"]["decision"] = self._serialize_ofs_decision(stk_ofa_decision)
-        report_bag["ofs"]["stock"]["net_score"] = stk_ofs_score.net_score
-
-        # ========== 10. Global bias filter ==========
-        global_bias_filter = GlobalBiasFilter(
-            flow_energy_min=20.0,
-            net_score_min=4.0,
-            exhaustion_max=50.0,
-            confidence_min=50.0,
-            fade_exhaustion_min=60.0
-        )
-
-        etf_signal = {
-            'flow_direction': etf_ofa_decision.flow_direction,
-            'flow_energy': etf_ofa_decision.flow_energy,
-            'net_score': etf_ofs_score.net_score,
-            'exhaustion_score': etf_ofa_decision.exhaustion_score,
-            'confidence': etf_ofa_decision.confidence,
-        }
-        global_bias = global_bias_filter.check_etf_bias(etf_signal)
-
-        report_bag["global_bias"]["etf_signal"] = etf_signal
-        report_bag["global_bias"]["allow_long"] = global_bias.allow_long
-        report_bag["global_bias"]["allow_fade_short"] = global_bias.allow_fade_short
-        report_bag["global_bias"]["filter_reason"] = getattr(global_bias, 'reason', None)
+            report_bag["msc"]["setup"] = "skipped"
+            report_bag["msc"]["adjusted_signal"] = "none"
+            report_bag["trade_gate"]["execute"] = False
+            # if self.record_scan:
+            #     await self._save_scan_report(report_bag)
+            return report_bag
 
         # ========== 11. MSC Analysis ==========
         execute = False
@@ -455,9 +485,7 @@ class SymbolAgent:
             )
             execute = trade_gate_result.execute
 
-            report_bag["trade_gate"]["execute"] = execute
-            report_bag["trade_gate"]["reason"] = getattr(trade_gate_result, 'reason', None)
-            report_bag["trade_gate"]["cd_gate_passed"] = getattr(trade_gate_result, 'cd_passed', None)
+            report_bag["trade_gate"] = trade_gate_result.to_dict()
         else:
             report_bag["session"]["timeframe_used"] = "5min"
             msc_config_5min = {'allow_ib_trades': True, 'band_multiplier': 4.0}
@@ -474,20 +502,14 @@ class SymbolAgent:
             )
             execute = trade_gate_result.execute
 
-            report_bag["trade_gate"]["execute"] = execute
-            report_bag["trade_gate"]["reason"] = getattr(trade_gate_result, 'reason', None)
-            report_bag["trade_gate"]["cd_gate_passed"] = getattr(trade_gate_result, 'cd_passed', None)
+            report_bag["c_trade_gate"] = trade_gate_result.to_dict()
 
         # Populate MSC results
-        report_bag["msc"]["trade_decision"] = self._serialize_trade_decision(msc_decision)
-        report_bag["msc"]["setup"] = msc_result.get("setup")
-        report_bag["msc"]["direction"] = msc_result.get("direction")
-        report_bag["msc"]["trigger_price"] = msc_result.get("trigger_price")
-        report_bag["msc"]["stop_price"] = msc_result.get("stop_price")
         report_bag["msc"]["target_price"] = msc_result.get("target_price")
         report_bag["msc"]["long_targets"] = msc_result.get("long_targets")
         report_bag["msc"]["adjusted_signal"] = msc_result.get("adjusted_signal")
         report_bag["msc"]["adjusted_quality"] = msc_result.get("adjusted_quality")
+        report_bag["msc"]["setup"] = msc_result.get("setup")
 
         self.scan_count += 1
         report_bag["scan_count"] = self.scan_count
@@ -517,7 +539,10 @@ class SymbolAgent:
 
                 # Check for strong volume confirmation and barrier analysis
                 barrier_adjusted = False
-                if msc_decision.volume_analysis.confirmation == VolumeConfirmation.STRONG_CONFIRM and msc_decision.entry_timing == "now":
+                if (msc_decision.volume_analysis
+                        and msc_decision.volume_analysis.confirmation == VolumeConfirmation.STRONG_CONFIRM
+                        and msc_decision.entry_timing == "now"
+                        and self.cd_tracker.get_state().rvol_cum > 1.2):
                     structure = msc_result["structure"]
                     nearest = structure.barrier_analysis.get_nearest_resistance_above(entry, min_distance=atr * 1.5)
                     if nearest is not None:
@@ -582,18 +607,26 @@ class SymbolAgent:
                     report_bag["outcome"]["action"] = "skipped"
                     report_bag["outcome"]["skip_reason"] = f"Trade gate blocked execution: {getattr(trade_gate_result, 'reason', 'unknown')}"
 
+
         # ========== 13. Save scan report ==========
         if self.record_scan:
-            await self._save_scan_report(report_bag)
+            if msc_result is not None:
+                reasoning_chain = msc_result.get("reasoning_chain", [])  # Safer
+                if reasoning_chain:
+                    reasoning_chain.append(f"execute={execute} | ofs_allow_trade={stock_allows} | etf_allow_trade={bias_allows}")
 
-    def _initialize_report_bag(self) -> dict[
-        str | Any, str | int | None | dict[str, str | None] | dict[str, None] | Any]:
+                for i, reason in enumerate(reasoning_chain):
+                    report_bag["a_chain"][chr(ord('a') + i)] = reason
+
+            # await self._save_scan_report(report_bag)
+        return report_bag
+    def _initialize_report_bag(self) -> Dict[str, Any]:
         report_bag = {
             "ticker": self.symbol,
             "etf": self.etf,
             "timestamp": datetime.now().isoformat(),
             "scan_count": self.scan_count,
-
+            "a_chain": {},
             # Session state
             "session": {
                 "date": str(self.date),
@@ -639,7 +672,7 @@ class SymbolAgent:
             },
 
             # OFS Results
-            "ofs": {
+            "b_ofs": {
                 "etf": {
                     "decision": None,
                     "net_score": None,
@@ -666,11 +699,7 @@ class SymbolAgent:
             },
 
             # Trade gate
-            "trade_gate": {
-                "execute": None,
-                "reason": None,
-                "cd_gate_passed": None,
-            },
+            "c_trade_gate": {},
 
             # Final outcome
             "outcome": {
@@ -688,20 +717,18 @@ class SymbolAgent:
                 "risk_reward": None,
                 "risk_per_share": None,
             },
+            "profile": {
+                "width": None,
+                "poc": None,
+                "close_vs_poc": None,
+            },
         }
         return report_bag
 
-    async def _save_scan_report(self, report_bag: Dict[str, Any]) -> None:
-        """Save scan report to database"""
-        try:
-            await self.scan_report_repository.add_scan_report(self.symbol, report_bag)
-        except Exception as e:
-            self.logger.warning(f"Failed to save scan report for {self.symbol}: {e}")
 
 
     def _is_wait_signal(self, result_dict: Dict[str, Any]) -> bool:
-        """Check if signal is a wait (pending) setup"""
-        signal_type = result_dict["adjusted_signal"] or ''
+        signal_type = result_dict.get("adjusted_signal") or ''
         return 'wait' in signal_type.lower()
 
     def _register_pending_setup(self, result_dict: Dict[str, Any], candle: Candle) -> None:
@@ -780,7 +807,8 @@ class SymbolAgent:
             quantity=final_size,
             close_price=trigger_price,
             stop_price=initial_stop_loss,
-            take_profit=take_profit
+            take_profit=take_profit,
+            use_ghost_url=self.trade_config.stop_trade
         )
 
         # Update report_bag with order result
@@ -811,7 +839,8 @@ class SymbolAgent:
                         report_bag=report_bag,
                         initial_risk_per_share=abs(trigger_price - stop_loss),
                         initial_quantity=quantity,
-                        actual_stop_loss=stop_loss
+                        actual_stop_loss=stop_loss,
+                        use_ghost_url=self.trade_config.stop_trade,
                     )
 
                     # Save to database using position repository
@@ -899,7 +928,7 @@ class TradingSessionManager:
         return self._sessions[symbol]
 
     def spin_agent(self, symbol: str, order_execution_service: OrderExecutionService = None,
-                   candlestick_service: CandleStickBarService = None, position_repository:TradePositionRepository = None,  scan_report_repository: ScanReportRepository = None ) -> SymbolAgent:
+                   candlestick_service: CandleStickBarService = None, position_repository:TradePositionRepository = None) -> SymbolAgent:
         """
         Create a new session for symbol.
 
@@ -908,7 +937,7 @@ class TradingSessionManager:
         self._check_daily_reset()
 
         symbol = symbol.upper()
-        session = SymbolAgent(symbol, self._today, order_execution_service, candlestick_service,position_repository,  scan_report_repository)
+        session = SymbolAgent(symbol, self._today, order_execution_service, candlestick_service,position_repository)
         self._sessions[symbol] = session
         return session
 
@@ -933,7 +962,7 @@ class TradingSessionManager:
             session.prev_daily_stats = prev_daily_stats
 
         session.last_scan_time = datetime.now(self.est_tz)
-        session.scan_count += 1
+
 
         return session
 

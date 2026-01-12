@@ -67,6 +67,9 @@ class CandleStickBarService:
 
         # First hour candles cache: { symbol: {'date': date, 'candles': List[Candle]} }
         self._first_hour_candles_cache: Dict[str, Dict] = {}
+        self._db_bars_cache: Dict[Tuple[str, str, str], List[Dict]] = {}
+        # Add to __init__:
+        self._rvol_baselines_cache: Dict[Tuple[str, str, str], Dict[int, Dict[str, float]]] = {}
 
     # -----------------------------------------------------------------------
     # Connection & Market Hours
@@ -174,6 +177,12 @@ class CandleStickBarService:
         Fetch RVOL baselines per slot from DB for 5min/15min bars.
         Includes pct_of_day_typical for intraday RVOL projection.
         """
+        today = datetime.now(self.est_tz).strftime("%Y-%m-%d")
+        cache_key = (symbol.upper(), timeframe, today)
+
+        if cache_key in self._rvol_baselines_cache:
+            return self._rvol_baselines_cache[cache_key]
+
         table_name = f"candles_{timeframe}"
         baselines: Dict[int, Dict[str, float]] = {}
 
@@ -209,6 +218,7 @@ class CandleStickBarService:
             cursor.close()
             conn.close()
 
+            self._rvol_baselines_cache[cache_key] = baselines
             return baselines
 
         except Exception as e:
@@ -457,15 +467,28 @@ class CandleStickBarService:
     # Database Bars (5min / 15min)
     # -----------------------------------------------------------------------
 
-    def get_database_bars(self, symbol: str, timeframe: str = "15min", limit: int = 100) -> List[Dict]:
+    def get_database_bars(self, symbol: str, timeframe: str = "15min", limit: int = 100, force_refresh: bool = False) -> List[Dict]:
         """
         Fetch bars from Postgres with ALL indicator values.
+        Caches results per symbol/timeframe/date.
         """
+        today = datetime.now(self.est_tz).strftime("%Y-%m-%d")
+        cache_key = (symbol.upper(), timeframe, today)
+
+        # Return cached if available and not forcing refresh
+        if not force_refresh and cache_key in self._db_bars_cache:
+            cached = self._db_bars_cache[cache_key]
+            # Return last `limit` bars from cache
+            return cached[-limit:] if len(cached) > limit else cached
+
         table_name = f"candles_{timeframe}"
 
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
+
+            # Fetch more than limit to maximize cache utility
+            fetch_limit = max(limit, 200)
 
             query = f"""
                 SELECT 
@@ -482,13 +505,12 @@ class CandleStickBarService:
                 ORDER BY timestamp DESC
                 LIMIT %s
             """
-            cursor.execute(query, (symbol.upper(), limit))
+            cursor.execute(query, (symbol.upper(), fetch_limit))
             rows = cursor.fetchall()
 
             bars: List[Dict] = []
             for row in rows:
                 ts = pd.to_datetime(row[0], utc=True).to_pydatetime()
-                # Normalize to pytz UTC for consistency
                 ts = self._normalize_timestamp(ts)
                 bars.append({
                     'timestamp': ts,
@@ -520,7 +542,11 @@ class CandleStickBarService:
             conn.close()
 
             bars.reverse()
-            return bars
+
+            # Cache full result
+            self._db_bars_cache[cache_key] = bars
+
+            return bars[-limit:] if len(bars) > limit else bars
 
         except psycopg2.Error as e:
             print(f"Database error fetching {symbol} bars: {e}")
@@ -528,6 +554,19 @@ class CandleStickBarService:
         except Exception as e:
             print(f"Error fetching database bars for {symbol}: {e}")
             return []
+
+    def clear_db_bars_cache(self, symbol: str = None, timeframe: str = None):
+        """Clear DB bars cache. Optionally filter by symbol/timeframe."""
+        if symbol is None and timeframe is None:
+            self._db_bars_cache.clear()
+        else:
+            keys_to_remove = [
+                k for k in self._db_bars_cache
+                if (symbol is None or k[0] == symbol.upper()) and
+                   (timeframe is None or k[1] == timeframe)
+            ]
+            for k in keys_to_remove:
+                del self._db_bars_cache[k]
 
     # -----------------------------------------------------------------------
     # Slope Calculation

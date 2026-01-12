@@ -2393,6 +2393,9 @@ class IntegratedAnalyzer:
 
         if stop_price and target_price:
             reasoning_chain.append(f"Stop: {stop_price:.2f} | Target: {target_price:.2f}")
+            reasoning_chain.append(f"Stop barrier: {stop_target["stop_barrier"]} | Target Barrier: {stop_target["target_barrier"]}")
+            reasoning_chain.append(
+                f"trigger_price : {bar_result.trigger_price} | risk_reward: {risk_reward}")
 
         # 9. BUILD TRADE DECISION
         structure_permits = (direction == "long" and structure_allows_long) or \
