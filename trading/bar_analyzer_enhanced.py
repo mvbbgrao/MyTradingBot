@@ -1676,16 +1676,14 @@ class BarAnalyzer:
 
                     if is_mean_reversion_setup:
                         if in_middle or not mean_rev_aligned:
-                            if signal == EntrySignal.ENTER_LONG:
-                                signal = EntrySignal.WAIT_LONG
-                                trigger_price = range_low
-                                reason = f"In consolidation - wait for low edge {trigger_price:.2f}"
-                            else:
-                                signal = EntrySignal.WAIT_SHORT
-                                trigger_price = range_high
-                                reason = f"In consolidation - wait for high edge {trigger_price:.2f}"
+                            # Not at edge = no valid reversal setup
+                            signal = EntrySignal.NO_TRADE
                             entry_now = False
-                            setup_quality = max(0, setup_quality - 15)
+                            trigger_price = None
+                            stop_price = None
+                            setup = SetupType.NONE
+                            setup_quality = 0
+                            reason = f"In consolidation middle - no reversal setup (edges: {range_low:.2f}-{range_high:.2f})"
                         else:
                             allowed_edge_fade = True
                             if opposing_bias:
