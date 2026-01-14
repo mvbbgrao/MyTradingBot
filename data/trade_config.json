@@ -13,6 +13,6 @@
   "adx_ignore_candles": 8,
   "ema39_vwap_bands_check": false,
   "use_spy_correlation" : true,
-   "use_spy_filter": false,
-    "use_sr_levels": false
+  "use_spy_filter": false,
+  "use_sr_levels": false
 }

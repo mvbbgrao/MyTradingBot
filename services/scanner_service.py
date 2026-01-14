@@ -201,7 +201,8 @@ class ScannerService:
             config_data = json.load(config_file)
             self.trade_config = TradeConfig(**config_data)
         self.logger.info(f"Loaded trade config from {self.trade_config_file}")
-        # await self.screener_service.check_and_run_half_past()
+        if self.trade_config.do_intra_scan:
+            await self.screener_service.check_and_run_quarter_hour()
 
         tickers = self.load_tickers()
         if not tickers:
@@ -222,7 +223,7 @@ class ScannerService:
         self.logger.info(f"Starting scan for {len(tickers)} tickers")
 
         # Limit concurrent scans to avoid pool exhaustion
-        semaphore = asyncio.Semaphore(30)  # Max 20 concurrent scans
+        semaphore = asyncio.Semaphore(25)  # Max 25 concurrent scans
 
         async def limited_scan(ticker):
             async with semaphore:

@@ -285,7 +285,7 @@ class SessionFlowTracker:
         self.slope_lookback = slope_lookback
         self.confidence_lookback = confidence_lookback
         self.volume_trend_lookback = volume_trend_lookback
-
+        self.initialized = False
         # Slope classification thresholds (normalized)
         self.slope_thresholds = slope_thresholds or {
             "strong": 0.3,

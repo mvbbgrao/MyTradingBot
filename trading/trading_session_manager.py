@@ -14,13 +14,13 @@ Supports persistence for restart recovery.
 import json
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, date, time
-from typing import Dict, List, Optional, Any
+from enum import Enum
+from typing import Dict, List, Optional, Any, Tuple
 import logging
 import asyncio
 import pytz
-
+from trading.trader_gate_keeper import TradeGateResult
 from services.daily_stats_service import DailyStats
-from data.scan_report_repository import ScanReportRepository
 from services.candle_models import ZigZagSignalType, Candle
 from services.candlestick_bars_service import CandleStickBarService
 from services.order_execution_service import OrderExecutionService
@@ -60,8 +60,53 @@ class TradeConfig:
     use_spy_correlation: bool
     use_spy_filter: bool
     use_sr_levels: bool
+    do_intra_scan:bool
 
 
+
+class SetupType(Enum):
+    """Setup types for pending triggers"""
+    REVERSAL_LONG = "reversal_long"
+    REVERSAL_SHORT = "reversal_short"
+    CONTINUATION_LONG = "continuation_long"
+    CONTINUATION_SHORT = "continuation_short"
+    BREAKOUT_LONG = "breakout_long"
+    BREAKOUT_SHORT = "breakout_short"
+    UNKNOWN = "unknown"
+
+
+@dataclass
+class TriggerTradeDecision:
+    """
+    Minimal TradeDecision for pending setup triggers.
+
+    Used when a pending setup triggers and needs to pass through
+    the full gatekeeper without a complete strategy analysis.
+    """
+    direction: str  # "long" or "short"
+    adjusted_quality: float
+    setup: SetupType
+    blocked_by: Optional[str] = None
+
+    # R:R fields for R:R gate
+    risk_reward: float = 0.0
+    rr: float = 0.0  # Alias
+
+    def should_execute_long(self, trigger_as_now: bool = False) -> Tuple[bool, str]:
+        """Check if long execution is allowed."""
+        if self.direction != "long":
+            return False, "Not a long setup"
+        if self.adjusted_quality < 30:
+            return False, f"Long quality too low ({self.adjusted_quality:.0f} < 30)"
+        return True, "Long ready - triggered setup"
+
+    def should_execute_short(self, trigger_as_now: bool = False) -> Tuple[bool, str]:
+        """Check if short execution is allowed."""
+        if self.direction != "short":
+            return False, "Not a short setup"
+        if self.adjusted_quality < 30:
+            return False, f"Short quality too low ({self.adjusted_quality:.0f} < 30)"
+        return True, "Short ready - triggered setup"
 class SymbolAgent:
     """
     Per-symbol session state for the trading day.
@@ -187,7 +232,9 @@ class SymbolAgent:
             "flow_direction": decision.flow_direction,
             "flow_energy": decision.flow_energy,
             "exhaustion_score": decision.exhaustion_score,
-            "confidence": decision.confidence
+            "confidence": decision.confidence,
+            "effective_mmr": decision.effective_mmr,
+            "intraday_mmr": decision.intraday_mmr,
         }
 
     def _serialize_trade_decision(self, decision: TradeDecision) -> Dict[str, Any]:
@@ -255,7 +302,8 @@ class SymbolAgent:
         current_5min_candle = candles_5min[-1]
         today_5min_candles = [candle for candle in candles_5min if
                               candle.timestamp.date() == current_5min_candle.timestamp.date()]
-        if len(today_5min_candles) % 3 == 0:
+        is_15min_boundary = len(today_5min_candles) % 3 == 0
+        if is_15min_boundary:
             candle_enricher.enrich_all_sessions(candles_15min, include_eth=False)
         current_15min_candle = candles_15min[-1]
         today_15min_candles = [candle for candle in candles_15min if
@@ -281,7 +329,7 @@ class SymbolAgent:
 
         report_bag["cd_state"]["5min"] = self._serialize_cd_state(self.cd_tracker.get_state())
 
-        if len(today_5min_candles) % 3 == 0:
+        if is_15min_boundary:
             if not self.cd_tracker_15min.initialized:
                 for candle in today_15min_candles[:-1]:  # Exclude last
                     self.cd_tracker_15min.update(candle)
@@ -295,7 +343,7 @@ class SymbolAgent:
             report_bag["outcome"]["skip_reason"] = "Active position exists"
             report_bag["msc"]["setup"] = "position_active"
             report_bag["msc"]["adjusted_signal"] = "none"
-            report_bag["trade_gate"]["execute"] = False
+            report_bag["c_trade_gate"]["execute"] = False
             # if self.record_scan:
             #     await self._save_scan_report(report_bag)
             return report_bag
@@ -429,18 +477,25 @@ class SymbolAgent:
                 report_bag["outcome"]["action"] = "skipped"
                 report_bag["outcome"]["skip_reason"] = f"Price ran past trigger, target {target} <= close {current_5min_candle.close} + 0.5*ATR"
             else:
-                cd_gate_result = self.check_cd_gate(setup.setup_type)
-                report_bag["pending_setups"]["cd_gate_check"] = {
-                    "passed": cd_gate_result.passed,
-                    "reason": getattr(cd_gate_result, 'reason', None),
-                }
+                gate_result = self.check_trigger_gate(
+                    setup=setup,
+                    candle=current_5min_candle,
+                    target_price=target,
+                    session_open=self.ib_candle.open,
+                    etf_ofs_score=etf_ofs_score,
+                    etf_ofs_decision=etf_ofa_decision,
+                    stock_ofs_score=stk_ofs_score,
+                    stock_ofs_decision=stk_ofa_decision
+                )
 
-                if cd_gate_result.passed and current_5min_candle.range_vs_atr < 2:
+                report_bag["pending_setups"]["gate_check"] =  gate_result.to_dict()
+
+                if gate_result.execute and current_5min_candle.range_vs_atr < 2:
                     report_bag["pending_setups"]["trigger_outcome"] = "executed"
                     report_bag["session"]["timeframe_used"] = "5min"
                     report_bag["msc"]["setup"] = setup.setup_type
                     report_bag["msc"]["adjusted_signal"] = "pending_trigger"
-                    report_bag["trade_gate"]["execute"] = True
+                    report_bag["c_trade_gate"]["execute"] = True
                     await self._create_entry_from_trigger(trigger, current_5min_candle, target, report_bag)
                     # if self.record_scan:
                     #     await self._save_scan_report(report_bag)
@@ -449,15 +504,15 @@ class SymbolAgent:
                     self.pending_tracker.cancel_all()
                     report_bag["pending_setups"]["trigger_outcome"] = "cd_gate_failed"
                     report_bag["outcome"]["action"] = "skipped"
-                    report_bag["outcome"]["skip_reason"] = f"CD gate failed: {getattr(cd_gate_result, 'reason', 'unknown')}"
+                    report_bag["outcome"]["skip_reason"] = f"CD gate failed: {getattr(gate_result, 'reason', 'unknown')}"
 
         # ========== 10. Check timeframe skip condition ==========
-        if len(today_15min_candles) >= 6 and len(today_5min_candles) % 3 != 0:
+        if len(today_15min_candles) >= 6 and not is_15min_boundary:
             report_bag["outcome"]["action"] = "skipped"
             report_bag["outcome"]["skip_reason"] = "Not on 15min boundary (post first hour)"
             report_bag["msc"]["setup"] = "skipped"
             report_bag["msc"]["adjusted_signal"] = "none"
-            report_bag["trade_gate"]["execute"] = False
+            report_bag["c_trade_gate"]["execute"] = False
             # if self.record_scan:
             #     await self._save_scan_report(report_bag)
             return report_bag
@@ -481,11 +536,11 @@ class SymbolAgent:
             trade_gate_result = self.trade_gate.should_execute_long(
                 msc_decision, self.cd_tracker_15min.get_state(),
                 self.ib_analysis, candles_15min[-1].close,
-                self.ib_candle.open, adj_quality > 70, 50
+                self.ib_candle.open, adj_quality > 70, 50, etf_ofs_score, etf_ofa_decision, stk_ofs_score, stk_ofa_decision
             )
             execute = trade_gate_result.execute
 
-            report_bag["trade_gate"] = trade_gate_result.to_dict()
+            report_bag["c_trade_gate"] = trade_gate_result.to_dict()
         else:
             report_bag["session"]["timeframe_used"] = "5min"
             msc_config_5min = {'allow_ib_trades': True, 'band_multiplier': 4.0}
@@ -498,7 +553,7 @@ class SymbolAgent:
             trade_gate_result = self.trade_gate.should_execute_long(
                 msc_decision, self.cd_tracker.get_state(),
                 self.ib_analysis, candles_5min[-1].close,
-                self.ib_candle.open, adj_quality > 70, 50
+                self.ib_candle.open, adj_quality > 70, 50, etf_ofs_score, etf_ofa_decision, stk_ofs_score, stk_ofa_decision
             )
             execute = trade_gate_result.execute
 
@@ -561,14 +616,10 @@ class SymbolAgent:
 
                 # Validate trade parameters
                 valid_prices = entry > 0.0 and stop_loss > 0.0 and target > 0.0 and entry != stop_loss
-                meets_rr = greater_risk_reward >= self.trade_config.risk_reward_ratio
 
                 if not valid_prices:
                     report_bag["outcome"]["action"] = "skipped"
                     report_bag["outcome"]["skip_reason"] = f"Invalid prices: entry={entry}, stop={stop_loss}, target={target}"
-                elif not meets_rr:
-                    report_bag["outcome"]["action"] = "skipped"
-                    report_bag["outcome"]["skip_reason"] = f"RR {greater_risk_reward} < min {self.trade_config.risk_reward_ratio}"
                 else:
                     # Calculate position size
                     position_size = self.trade_config.risk_amount / (entry - stop_loss)
@@ -620,6 +671,101 @@ class SymbolAgent:
 
             # await self._save_scan_report(report_bag)
         return report_bag
+
+    def check_trigger_gate(
+            self,
+            setup,  # PendingSetup from pending_tracker
+            candle,  # Current candle (Candle)
+            target_price,
+            session_open,
+            etf_ofs_score,
+            etf_ofs_decision,
+            stock_ofs_score,
+            stock_ofs_decision
+
+    ) -> TradeGateResult:
+        """
+        Run full gatekeeper check for a pending setup trigger.
+
+        This method creates a minimal TradeDecision from the pending setup
+        and runs it through the full TradeGate with OFS data.
+
+        Args:
+            setup: PendingSetup that triggered
+            candle: Current candle at trigger time
+            target_price: Calculated target price
+            etf_symbol: ETF symbol for OFS lookup (optional, uses self.etf if None)
+
+        Returns:
+            TradeGateResult with full gate analysis
+        """
+        from trading.trader_gate_keeper import TradeGate, TradeGateResult
+        from trading.ib_analyzer import IBAnalysis
+
+        # Get ETF symbol
+        etf = self.etf
+
+        # -----------------------------------------------------------------
+        # 1. Build minimal TradeDecision from pending setup
+        # -----------------------------------------------------------------
+
+        # Parse setup type
+        setup_type_str = setup.setup_type if isinstance(setup.setup_type, str) else str(setup.setup_type)
+        try:
+            setup_enum = SetupType(setup_type_str.lower())
+        except ValueError:
+            setup_enum = SetupType.UNKNOWN
+
+        # Calculate R:R
+        if setup.direction == "long":
+            risk = candle.close - setup.stop_price
+            reward = target_price - candle.close
+        else:
+            risk = setup.stop_price - candle.close
+            reward = candle.close - target_price
+
+        rr = reward / risk if risk > 0 else 0.0
+
+        # Create minimal trade decision
+        trade_decision = TriggerTradeDecision(
+            direction=setup.direction,
+            adjusted_quality=setup.setup_quality,
+            setup=setup_enum,
+            risk_reward=rr,
+            rr=rr
+        )
+
+        # -----------------------------------------------------------------
+        # 2. Get current CD state
+        # -----------------------------------------------------------------
+        cd_state = self.cd_tracker.get_state()
+
+        # -----------------------------------------------------------------
+        # 3. Get IB analysis (or use neutral if not available)
+        # -----------------------------------------------------------------
+        ib_analysis = getattr(self, 'ib_analysis', None)
+        if ib_analysis is None:
+            ib_analysis = IBAnalysis()  # Neutral
+
+        # -----------------------------------------------------------------
+        # 4. Run full gatekeeper check
+        # -----------------------------------------------------------------
+        result = TradeGate.should_execute(
+            trade_decision=trade_decision,
+            cd_state=cd_state,
+            ib_analysis=ib_analysis,
+            current_price=candle.close,
+            session_open=session_open,
+            trigger_as_now=True,
+            min_quality=50,
+            ofs_score=etf_ofs_score,
+            ofs_decision=etf_ofs_decision,
+            stock_ofs_score=stock_ofs_score,
+            stock_ofs_decision=stock_ofs_decision
+        )
+
+
+        return result
     def _initialize_report_bag(self) -> Dict[str, Any]:
         report_bag = {
             "ticker": self.symbol,
@@ -660,7 +806,7 @@ class SymbolAgent:
                 "triggers_found": None,
                 "trigger_details": None,
                 "trigger_outcome": None,
-                "cd_gate_check": None,
+                "gate_check": None,
             },
 
             # Global bias filter
