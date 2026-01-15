@@ -946,11 +946,11 @@ class SessionFlowGate:
 
     @classmethod
     def _check_volume(
-        cls,
-        state: SessionFlowState,
-        direction: str,
-        quality: float,
-        setup_type: str,
+            cls,
+            state: SessionFlowState,
+            direction: str,
+            quality: float,
+            setup_type: str,
     ) -> SessionFlowGateResult:
         is_breakout = setup_type in {
             "breakout", "continuation",
@@ -967,29 +967,59 @@ class SessionFlowGate:
 
         rvol = state.rvol_cum
 
-        # HARD BLOCK: incremental participation collapsing (any setup)
-        # if state.volume_trend == VolumeTrend.COLLAPSING:
-        #     return SessionFlowGateResult(
-        #         passed=False,
-        #         quality_multiplier=0.0,
-        #         reason="Volume collapsing (incremental participation) - no trade",
-        #         is_hard_block=True,
-        #         volume_passed=False,
-        #         volume_reason="Volume collapsing",
-        #     )
+        # =====================================================================
+        # CD QUALITY OVERRIDE: Relax volume requirements when CD is exceptional
+        # =====================================================================
+        # When CD metrics are screaming a direction, volume may lag (especially
+        # early session) but the move is still valid. Lower the threshold.
 
-        # BREAKOUT / CONTINUATION - strict
+        cd_exceptionally_bullish = (
+                state.cd_momentum == CDMomentum.STRONG_BUYING and
+                state.cd_slope_strength >= 80 and
+                state.cd_making_new_highs and
+                direction == "long"
+        )
+
+        cd_exceptionally_bearish = (
+                state.cd_momentum == CDMomentum.STRONG_SELLING and
+                state.cd_slope_strength >= 80 and
+                state.cd_making_new_lows and
+                direction == "short"
+        )
+
+        cd_override_active = cd_exceptionally_bullish or cd_exceptionally_bearish
+
+        # Relaxed threshold when CD is exceptional (0.70 vs 0.999)
+        effective_rvol_block = 0.70 if cd_override_active else cls.RVOL_BLOCK
+
+        # Log the override for debugging
+        override_note = ""
+        if cd_override_active and rvol < cls.RVOL_BLOCK and rvol >= effective_rvol_block:
+            override_note = f" [CD override: {cls.RVOL_BLOCK:.2f}→{effective_rvol_block:.2f}]"
+
+        # =====================================================================
+        # BREAKOUT / CONTINUATION - strict volume requirements
+        # =====================================================================
         if is_breakout:
-            if rvol < cls.RVOL_BLOCK:
+            if rvol < effective_rvol_block:
                 return SessionFlowGateResult(
                     passed=False,
                     quality_multiplier=0.0,
-                    reason=f"Breakout blocked - no volume (rvol_cum={rvol:.2f} < {cls.RVOL_BLOCK})",
+                    reason=f"Breakout blocked - no volume (rvol_cum={rvol:.2f} < {effective_rvol_block:.2f})",
                     is_hard_block=True,
                     volume_passed=False,
-                    volume_reason="Breakout needs volume >= 1.0",
+                    volume_reason=f"Breakout needs volume >= {effective_rvol_block:.2f}",
                 )
             elif rvol < 1.2:
+                # Passed the block but still below ideal - penalize unless CD override
+                if cd_override_active:
+                    return SessionFlowGateResult(
+                        passed=True,
+                        quality_multiplier=0.95,
+                        reason=f"Breakout with low volume but strong CD (rvol_cum={rvol:.2f}){override_note}",
+                        volume_passed=True,
+                        volume_reason=f"CD override compensates for low volume (95%)",
+                    )
                 return SessionFlowGateResult(
                     passed=False,
                     quality_multiplier=0.0,
@@ -1008,24 +1038,27 @@ class SessionFlowGate:
                     volume_reason=f"Below ideal breakout volume ({mult:.0%})",
                 )
 
+        # =====================================================================
         # INSIDE BAR
+        # =====================================================================
         if is_inside_bar:
-            if rvol < cls.RVOL_BLOCK:
+            if rvol < effective_rvol_block:
                 return SessionFlowGateResult(
                     passed=False,
                     quality_multiplier=0.0,
-                    reason=f"Inside bar blocked - no volume (rvol_cum={rvol:.2f} < {cls.RVOL_BLOCK})",
+                    reason=f"Inside bar blocked - no volume (rvol_cum={rvol:.2f} < {effective_rvol_block:.2f})",
                     is_hard_block=True,
                     volume_passed=False,
-                    volume_reason="Inside bar breakout needs volume >= 1.0",
+                    volume_reason=f"Inside bar breakout needs volume >= {effective_rvol_block:.2f}",
                 )
             elif rvol < cls.RVOL_MIN_OTHER:
+                mult = 0.95 if cd_override_active else 0.9
                 return SessionFlowGateResult(
                     passed=True,
-                    quality_multiplier=0.9,
-                    reason=f"Inside bar with weak volume (rvol_cum={rvol:.2f} < {cls.RVOL_MIN_OTHER})",
+                    quality_multiplier=mult,
+                    reason=f"Inside bar with weak volume (rvol_cum={rvol:.2f} < {cls.RVOL_MIN_OTHER}){override_note}",
                     volume_passed=True,
-                    volume_reason="Below ideal inside bar volume (75%)",
+                    volume_reason=f"Below ideal inside bar volume ({mult:.0%})",
                 )
             elif rvol < cls.RVOL_MIN_BREAKOUT:
                 return SessionFlowGateResult(
@@ -1036,24 +1069,27 @@ class SessionFlowGate:
                     volume_reason="Moderate volume (90%)",
                 )
 
+        # =====================================================================
         # PULLBACK
+        # =====================================================================
         if is_pullback:
-            if rvol < cls.RVOL_BLOCK:
+            if rvol < effective_rvol_block:
                 return SessionFlowGateResult(
                     passed=False,
                     quality_multiplier=0.0,
-                    reason=f"Pullback blocked - no volume (rvol_cum={rvol:.2f} < {cls.RVOL_BLOCK})",
+                    reason=f"Pullback blocked - no volume (rvol_cum={rvol:.2f} < {effective_rvol_block:.2f})",
                     is_hard_block=True,
                     volume_passed=False,
-                    volume_reason="Pullback needs volume >= 1.0",
+                    volume_reason=f"Pullback needs volume >= {effective_rvol_block:.2f}",
                 )
             elif rvol < cls.RVOL_MIN_OTHER:
+                mult = 0.95 if cd_override_active else 0.90
                 return SessionFlowGateResult(
                     passed=True,
-                    quality_multiplier=0.90,
-                    reason=f"Pullback with weak volume (rvol_cum={rvol:.2f} < {cls.RVOL_MIN_OTHER})",
+                    quality_multiplier=mult,
+                    reason=f"Pullback with weak volume (rvol_cum={rvol:.2f} < {cls.RVOL_MIN_OTHER}){override_note}",
                     volume_passed=True,
-                    volume_reason="Below ideal pullback volume (80%)",
+                    volume_reason=f"Below ideal pullback volume ({mult:.0%})",
                 )
             elif rvol < cls.RVOL_MIN_BREAKOUT:
                 return SessionFlowGateResult(
@@ -1064,24 +1100,27 @@ class SessionFlowGate:
                     volume_reason="Moderate volume (90%)",
                 )
 
+        # =====================================================================
         # REVERSAL
+        # =====================================================================
         if is_reversal:
-            if rvol < cls.RVOL_BLOCK:
+            if rvol < effective_rvol_block:
                 return SessionFlowGateResult(
                     passed=False,
                     quality_multiplier=0.0,
-                    reason=f"Reversal blocked - no volume (rvol_cum={rvol:.2f} < {cls.RVOL_BLOCK})",
+                    reason=f"Reversal blocked - no volume (rvol_cum={rvol:.2f} < {effective_rvol_block:.2f})",
                     is_hard_block=True,
                     volume_passed=False,
-                    volume_reason="Reversal needs volume >= 1.0",
+                    volume_reason=f"Reversal needs volume >= {effective_rvol_block:.2f}",
                 )
             elif rvol < cls.RVOL_MIN_OTHER:
+                mult = 0.95 if cd_override_active else 0.9
                 return SessionFlowGateResult(
                     passed=True,
-                    quality_multiplier=0.9,
-                    reason=f"Reversal with weak volume (rvol_cum={rvol:.2f} < {cls.RVOL_MIN_OTHER})",
+                    quality_multiplier=mult,
+                    reason=f"Reversal with weak volume (rvol_cum={rvol:.2f} < {cls.RVOL_MIN_OTHER}){override_note}",
                     volume_passed=True,
-                    volume_reason="Below ideal reversal volume (85%)",
+                    volume_reason=f"Below ideal reversal volume ({mult:.0%})",
                 )
             elif rvol < cls.RVOL_MIN_BREAKOUT:
                 return SessionFlowGateResult(
@@ -1092,27 +1131,32 @@ class SessionFlowGate:
                     volume_reason="Moderate volume (95%)",
                 )
 
-        # UNKNOWN
+        # =====================================================================
+        # UNKNOWN / NONE setup type
+        # =====================================================================
         if setup_type in {"none", "unknown", ""}:
-            if rvol < cls.RVOL_BLOCK:
+            if rvol < effective_rvol_block:
                 return SessionFlowGateResult(
                     passed=False,
                     quality_multiplier=0.0,
-                    reason=f"No volume participation (rvol_cum={rvol:.2f} < {cls.RVOL_BLOCK})",
+                    reason=f"No volume participation (rvol_cum={rvol:.2f} < {effective_rvol_block:.2f})",
                     is_hard_block=True,
                     volume_passed=False,
-                    volume_reason="Need volume >= 1.0",
+                    volume_reason=f"Need volume >= {effective_rvol_block:.2f}",
                 )
             elif rvol < cls.RVOL_MIN_OTHER:
+                mult = 0.95 if cd_override_active else 0.9
                 return SessionFlowGateResult(
                     passed=True,
-                    quality_multiplier=0.9,
-                    reason=f"Weak volume (rvol_cum={rvol:.2f})",
+                    quality_multiplier=mult,
+                    reason=f"Weak volume (rvol_cum={rvol:.2f}){override_note}",
                     volume_passed=True,
-                    volume_reason="Weak volume (80%)",
+                    volume_reason=f"Weak volume ({mult:.0%})",
                 )
 
+        # =====================================================================
         # PENALTY: incremental participation fading
+        # =====================================================================
         if state.volume_trend in (VolumeTrend.FADING, VolumeTrend.COLLAPSING):
             return SessionFlowGateResult(
                 passed=True,
@@ -1122,7 +1166,9 @@ class SessionFlowGate:
                 volume_reason="Volume trend fading (80%)",
             )
 
+        # =====================================================================
         # BONUS: strong volume
+        # =====================================================================
         if rvol >= cls.RVOL_STRONG:
             return SessionFlowGateResult(
                 passed=True,
@@ -1157,7 +1203,6 @@ class SessionFlowGate:
             volume_passed=True,
             volume_reason="Volume adequate",
         )
-
     # -------------------------------------------------------------------------
     # Combine
     # -------------------------------------------------------------------------

@@ -27,7 +27,7 @@ from services.order_execution_service import OrderExecutionService
 from data.position_respository import TradePositionRepository
 from config.settings import (LAST_TRADING_DAY, TRADE_CONFIG_FILE, TRADERPOST_URL)
 from data.models import TradeSide, TradePosition, MarketRegimeState
-from trading.bar_analyzer_enhanced import VolumeConfirmation
+from trading.bar_analyzer_enhanced import VolumeConfirmation, SetupType
 from trading.candle_enricher import CandleEnricher
 from trading.cum_delta_tracker import CDTracker, CDGateResult, CDState
 from trading.global_bias_filter import GlobalBiasFilter
@@ -63,16 +63,6 @@ class TradeConfig:
     do_intra_scan:bool
 
 
-
-class SetupType(Enum):
-    """Setup types for pending triggers"""
-    REVERSAL_LONG = "reversal_long"
-    REVERSAL_SHORT = "reversal_short"
-    CONTINUATION_LONG = "continuation_long"
-    CONTINUATION_SHORT = "continuation_short"
-    BREAKOUT_LONG = "breakout_long"
-    BREAKOUT_SHORT = "breakout_short"
-    UNKNOWN = "unknown"
 
 
 @dataclass

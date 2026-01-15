@@ -48,7 +48,7 @@ class PendingSetup:
     created_bar_idx: int  # Bar index when created
     setup_quality: float  # Quality score from analyzer
     reason: str  # Why this setup was identified
-
+    setup_quality : float
     # State tracking
     state: PendingSetupState = PendingSetupState.ACTIVE
     triggered_bar_idx: Optional[int] = None
