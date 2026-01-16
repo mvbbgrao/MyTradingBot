@@ -33,7 +33,7 @@ from trading.cum_delta_tracker import CDTracker, CDGateResult, CDState
 from trading.global_bias_filter import GlobalBiasFilter
 from trading.hybrid_adaptive_analyzer import HybridAnalysisResult, HybridAdaptiveAnalyzer, HybridConfig, \
     HybridAnalysisInput
-from trading.ib_analyzer import IBAnalyzer, IBAnalysis
+from trading.ib_analyzer import IBAnalyzer, IBAnalysis, IBBias
 from trading.market_cycle_regime import IntradayRegimeEngine, MarketCycleRegime
 from trading.market_structure_context import TradeDecision
 from trading.order_flow_models import TradeabilityConfig, OFSDecision
@@ -513,14 +513,16 @@ class SymbolAgent:
         msc_result = None
         ema39 = candles_15min[-1].ema39
         atr = candles_15min[-1].atr
-
+        band_multiplier = 4.0
+        if self.ib_analysis.bias == IBBias.STRONG_BULLISH and self.ib_candle.open > ema39 + 2 * atr and self.ib_candle.close < ema39 + 3.5 * atr:
+            band_multiplier = 5
         if len(today_15min_candles) >= 6:
             report_bag["session"]["timeframe_used"] = "15min"
-            msc_config_15min = {'allow_ib_trades': True, 'session_config': 'orb_15min', 'band_multiplier': 4.0}
+            msc_config_15min = {'allow_ib_trades': True, 'session_config': 'orb_15min', 'band_multiplier': band_multiplier}
             report_bag["msc"]["config"] = msc_config_15min
 
             msc_analyzer_15min = self.get_or_create_analyzer(bar_timeframe_minutes=15, config=msc_config_15min)
-            msc_result = msc_analyzer_15min.analyze(today_15min_candles, ema39, atr, self.daily_stats.atr)
+            msc_result = msc_analyzer_15min.analyze(today_15min_candles, ema39, atr, self.daily_stats.atr, cd_momentum=self.cd_tracker_15min.get_state().cd_momentum.value)
             msc_decision = msc_result["trade_decision"]
             adj_quality = msc_result.get("adjusted_quality")
             trade_gate_result = self.trade_gate.should_execute_long(
@@ -533,11 +535,11 @@ class SymbolAgent:
             report_bag["c_trade_gate"] = trade_gate_result.to_dict()
         else:
             report_bag["session"]["timeframe_used"] = "5min"
-            msc_config_5min = {'allow_ib_trades': True, 'band_multiplier': 4.0}
+            msc_config_5min = {'allow_ib_trades': True, 'band_multiplier': band_multiplier}
             report_bag["msc"]["config"] = msc_config_5min
 
             msc_analyzer_5min = self.get_or_create_analyzer(bar_timeframe_minutes=5, config=msc_config_5min)
-            msc_result = msc_analyzer_5min.analyze(today_5min_candles, ema39, atr, self.daily_stats.atr)
+            msc_result = msc_analyzer_5min.analyze(today_5min_candles, ema39, atr, self.daily_stats.atr, cd_momentum=self.cd_tracker_15min.get_state().cd_momentum.value)
             msc_decision = msc_result["trade_decision"]
             adj_quality = msc_result.get("adjusted_quality")
             trade_gate_result = self.trade_gate.should_execute_long(
@@ -562,6 +564,7 @@ class SymbolAgent:
         # ========== 12. Trade decision logic ==========
         bias_allows = global_bias.allow_long or global_bias.allow_fade_short
         stock_allows = stk_ofa_decision.direction == "long" and stk_ofa_decision.allow_trade
+        report_bag["b_ofs"]["stock"]["allow_long_trade"] = stock_allows
 
         if not bias_allows:
             report_bag["outcome"]["action"] = "skipped"

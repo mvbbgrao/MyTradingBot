@@ -1945,19 +1945,31 @@ def calculate_stop_target(
         session_style: str = None,
         volume_confirmation: str = None,
         ib_bias: str = None,
+        # NEW: Dynamic target aggressiveness parameters
+        setup_type: str = None,
+        impulse_strength: float = None,
+        cd_momentum: str = None,
 ) -> Dict:
     """
-    Calculate stop and target based on barriers with session-aware target selection.
+    Calculate stop and target based on barriers with dynamic target selection.
 
-    Session styles that use extended targets:
-    - aggressive_breakout: Skip nearest target if too close, use IB extensions
-    - pullback_continuation: Use nearest target (conservative)
-    - fade_extremes: Use nearest target (mean reversion)
-    - reversion: Use nearest target
-    - wait/avoid: Use nearest target
+    Target aggressiveness is determined by a scoring system:
+    - STRONG mode: Skip weak barriers, aim for major barriers (yesterday_high, etc.)
+    - MODERATE mode: Skip very close barriers, use decent targets
+    - WEAK mode: Use nearest target (conservative, for fades)
 
-    Volume confirmation boost:
-    - strong_confirm + aggressive style → further extend targets
+    Scoring factors:
+    - Volume: strong_confirm (+2), confirm (+1), divergence (-2)
+    - Setup: reversal/breakout (+1), fade/inside_bar (-1)
+    - Impulse: RvA >= 1.5 (+1), < 1.0 (-1)
+    - IB aligned: yes (+1), opposing (-1)
+    - Session style: aggressive_breakout (+1), fade_extremes (-1)
+    - CD momentum: strong_buying/selling (+1)
+
+    Score thresholds:
+    - Score >= 3 → STRONG (min 1.0 ATR, skip weak barriers)
+    - Score >= 1 → MODERATE (min 0.6 ATR)
+    - Score < 1 → WEAK (min 0.3 ATR)
 
     Args:
         direction: "long" or "short"
@@ -1968,6 +1980,9 @@ def calculate_stop_target(
         session_style: PhaseTradeStyle value (e.g., "aggressive_breakout")
         volume_confirmation: VolumeConfirmation value (e.g., "strong_confirm")
         ib_bias: Directional bias from IB analysis (e.g., "strong_bullish")
+        setup_type: Setup type (e.g., "reversal_long", "breakout", "fade")
+        impulse_strength: Range vs ATR ratio (e.g., 1.5)
+        cd_momentum: CD momentum state (e.g., "strong_buying", "neutral")
 
     Returns:
         Dict with stop_price, target_price, barriers, risk_reward,
@@ -1995,15 +2010,16 @@ def calculate_stop_target(
         return empty_result
 
     # Build support/resistance lists (excluding IB high/low as direct barriers)
+    # Store (price, BarrierType enum) tuples for type checking
     support = [
-        (b.price, b.barrier_type.value)
+        (b.price, b.barrier_type)
         for b in barriers
         if not b.is_resistance
            and b.price < current_price
            and b.barrier_type not in (BarrierType.IB_LOW, BarrierType.IB_HIGH)
     ]
     resistance = [
-        (b.price, b.barrier_type.value)
+        (b.price, b.barrier_type)
         for b in barriers
         if b.is_resistance
            and b.price > current_price
@@ -2019,37 +2035,102 @@ def calculate_stop_target(
     short_targets = [price for price, _ in support]
 
     # =========================================================================
-    # SESSION-AWARE TARGET SELECTION
+    # DYNAMIC TARGET AGGRESSIVENESS SCORING
     # =========================================================================
 
-    # Minimum target distance by session style (in ATR multiples)
-    MIN_TARGET_ATR_BY_STYLE = {
-        "aggressive_breakout": 0.8,  # Need room to run
-        "pullback_continuation": 0.5,  # Moderate
-        "fade_extremes": 0.3,  # Tight is OK for mean reversion
-        "reversion": 0.3,
-        "wait": 0.5,
-        "avoid": 0.5,
-    }
+    # Build barrier type sets based on their assigned strength
+    WEAK_BARRIER_TYPES = {b.barrier_type for b in barriers if b.strength == BarrierStrength.WEAK}
+    MODERATE_BARRIER_TYPES = {b.barrier_type for b in barriers if b.strength == BarrierStrength.MODERATE}
+    STRONG_BARRIER_TYPES = {b.barrier_type for b in barriers if b.strength in (BarrierStrength.STRONG, BarrierStrength.CONFIRMED)}
 
-    # Default minimum target distance
-    min_target_atr = MIN_TARGET_ATR_BY_STYLE.get(session_style, 0.5)
-    min_target_distance = atr * min_target_atr
+    # Calculate aggressiveness score
+    target_score = 0
+    score_reasons = []
 
-    # Volume surge boosts minimum distance for aggressive styles
-    volume_is_strong = volume_confirmation in ("strong_confirm", "confirm")
-    if volume_is_strong and session_style == "aggressive_breakout":
-        min_target_distance *= config.get('volume_surge_target_boost', 1.3)
+    # Volume factor (+2 strong, +1 confirm, -2 divergence)
+    if volume_confirmation == "strong_confirm":
+        target_score += 2
+        score_reasons.append("vol_strong+2")
+    elif volume_confirmation == "confirm":
+        target_score += 1
+        score_reasons.append("vol_confirm+1")
+    elif volume_confirmation in ("divergence", "strong_divergence"):
+        target_score -= 2
+        score_reasons.append("vol_div-2")
 
-    # IB bias alignment can further boost for breakouts
+    # Setup type factor (+1 reversal/breakout, -1 fade)
+    if setup_type:
+        setup_lower = setup_type.lower()
+        if any(s in setup_lower for s in ["reversal", "breakout", "continuation"]):
+            target_score += 1
+            score_reasons.append("setup_strong+1")
+        elif any(s in setup_lower for s in ["fade", "inside_bar"]):
+            target_score -= 1
+            score_reasons.append("setup_weak-1")
+
+    # Impulse strength factor (+1 if >= 1.5, -1 if < 1.0)
+    if impulse_strength is not None:
+        if impulse_strength >= 1.5:
+            target_score += 1
+            score_reasons.append(f"impulse{impulse_strength:.1f}+1")
+        elif impulse_strength < 1.0:
+            target_score -= 1
+            score_reasons.append(f"impulse{impulse_strength:.1f}-1")
+
+    # IB alignment factor
     ib_aligned = False
     if direction == "long" and ib_bias in ("strong_bullish", "bullish"):
         ib_aligned = True
+        target_score += 1
+        score_reasons.append("ib_aligned+1")
     elif direction == "short" and ib_bias in ("strong_bearish", "bearish"):
         ib_aligned = True
+        target_score += 1
+        score_reasons.append("ib_aligned+1")
+    elif ib_bias:
+        # IB opposes direction
+        if direction == "long" and ib_bias in ("strong_bearish", "bearish"):
+            target_score -= 1
+            score_reasons.append("ib_opposes-1")
+        elif direction == "short" and ib_bias in ("strong_bullish", "bullish"):
+            target_score -= 1
+            score_reasons.append("ib_opposes-1")
 
-    if ib_aligned and session_style == "aggressive_breakout":
-        min_target_distance *= config.get('ib_aligned_target_boost', 1.1)
+    # Session style factor
+    if session_style == "aggressive_breakout":
+        target_score += 1
+        score_reasons.append("style_aggr+1")
+    elif session_style == "fade_extremes":
+        target_score -= 1
+        score_reasons.append("style_fade-1")
+
+    # CD momentum factor
+    if cd_momentum:
+        cd_lower = cd_momentum.lower()
+        if "strong" in cd_lower:
+            target_score += 1
+            score_reasons.append("cd_strong+1")
+
+    # Determine target mode based on score
+    if target_score >= 3:
+        target_mode = "strong"
+        min_target_atr = 1.0
+        skip_weak_barriers = True
+    elif target_score >= 1:
+        target_mode = "moderate"
+        min_target_atr = 0.6
+        skip_weak_barriers = False
+    else:
+        target_mode = "weak"
+        min_target_atr = 0.3
+        skip_weak_barriers = False
+
+    min_target_distance = atr * min_target_atr
+
+    # Volume surge can further boost for strong/moderate modes
+    volume_is_strong = volume_confirmation in ("strong_confirm", "confirm")
+    if volume_is_strong and target_mode in ("strong", "moderate"):
+        min_target_distance *= config.get('volume_surge_target_boost', 1.2)
 
     # =========================================================================
     # SELECT STOP AND TARGET
@@ -2068,18 +2149,30 @@ def calculate_stop_target(
         # Stop: nearest support (unchanged)
         if support:
             stop_price = support[0][0] - stop_buffer
-            stop_barrier = support[0][1]
+            stop_barrier = support[0][1].value  # Convert enum to string
 
-        # Target: session-aware selection
+        # Target: dynamic selection based on score
         if resistance:
             # Store original (nearest) target for logging
             original_target = resistance[0][0]
-            original_target_barrier = resistance[0][1]
+            original_target_barrier = resistance[0][1]  # Keep as enum for comparison
 
-            # Find first target that meets minimum distance
+            # Find first target that meets criteria
             target_idx = 0
             for i, (price, barrier_type) in enumerate(resistance):
                 target_distance = price - current_price
+
+                # In strong mode, skip weak barriers even if they meet distance
+                if skip_weak_barriers and barrier_type in WEAK_BARRIER_TYPES:
+                    # Check if there's a strong barrier within reasonable range (2.5x distance)
+                    has_better_target = False
+                    for j, (p2, bt2) in enumerate(resistance[i+1:], i+1):
+                        if bt2 in STRONG_BARRIER_TYPES and (p2 - current_price) <= target_distance * 2.5:
+                            has_better_target = True
+                            break
+                    if has_better_target:
+                        continue  # Skip this weak barrier
+
                 if target_distance >= min_target_distance:
                     target_idx = i
                     break
@@ -2088,37 +2181,51 @@ def calculate_stop_target(
                     target_idx = i
 
             target_price = resistance[target_idx][0]
-            target_barrier = resistance[target_idx][1]
+            target_barrier = resistance[target_idx][1].value  # Convert enum to string
 
             # Check if we escalated
-            if target_idx > 0:
+            if target_idx > 0 or (skip_weak_barriers and original_target_barrier in WEAK_BARRIER_TYPES):
                 target_escalated = True
                 reasons = []
-                reasons.append(f"style={session_style}")
+                reasons.append(f"mode={target_mode}(score={target_score})")
+                if skip_weak_barriers and original_target_barrier in WEAK_BARRIER_TYPES:
+                    reasons.append(f"skipped_weak={original_target_barrier.value}")
                 if volume_is_strong:
                     reasons.append("volume=strong")
                 if ib_aligned:
                     reasons.append("ib_aligned")
                 reasons.append(f"min_dist={min_target_distance:.2f}")
-                reasons.append(f"orig={original_target:.2f}({original_target_barrier})")
+                reasons.append(f"orig={original_target:.2f}({original_target_barrier.value})")
                 escalation_reason = " | ".join(reasons)
 
     elif direction == "short":
         # Stop: nearest resistance (unchanged)
         if resistance:
             stop_price = resistance[0][0] + stop_buffer
-            stop_barrier = resistance[0][1]
+            stop_barrier = resistance[0][1].value  # Convert enum to string
 
-        # Target: session-aware selection
+        # Target: dynamic selection based on score
         if support:
             # Store original (nearest) target for logging
             original_target = support[0][0]
-            original_target_barrier = support[0][1]
+            original_target_barrier = support[0][1]  # Keep as enum for comparison
 
-            # Find first target that meets minimum distance
+            # Find first target that meets criteria
             target_idx = 0
             for i, (price, barrier_type) in enumerate(support):
                 target_distance = current_price - price
+
+                # In strong mode, skip weak barriers even if they meet distance
+                if skip_weak_barriers and barrier_type in WEAK_BARRIER_TYPES:
+                    # Check if there's a strong barrier within reasonable range (2.5x distance)
+                    has_better_target = False
+                    for j, (p2, bt2) in enumerate(support[i+1:], i+1):
+                        if bt2 in STRONG_BARRIER_TYPES and (current_price - p2) <= target_distance * 2.5:
+                            has_better_target = True
+                            break
+                    if has_better_target:
+                        continue  # Skip this weak barrier
+
                 if target_distance >= min_target_distance:
                     target_idx = i
                     break
@@ -2127,19 +2234,21 @@ def calculate_stop_target(
                     target_idx = i
 
             target_price = support[target_idx][0]
-            target_barrier = support[target_idx][1]
+            target_barrier = support[target_idx][1].value  # Convert enum to string
 
             # Check if we escalated
-            if target_idx > 0:
+            if target_idx > 0 or (skip_weak_barriers and original_target_barrier in WEAK_BARRIER_TYPES):
                 target_escalated = True
                 reasons = []
-                reasons.append(f"style={session_style}")
+                reasons.append(f"mode={target_mode}(score={target_score})")
+                if skip_weak_barriers and original_target_barrier in WEAK_BARRIER_TYPES:
+                    reasons.append(f"skipped_weak={original_target_barrier.value}")
                 if volume_is_strong:
                     reasons.append("volume=strong")
                 if ib_aligned:
                     reasons.append("ib_aligned")
                 reasons.append(f"min_dist={min_target_distance:.2f}")
-                reasons.append(f"orig={original_target:.2f}({original_target_barrier})")
+                reasons.append(f"orig={original_target:.2f}({original_target_barrier.value})")
                 escalation_reason = " | ".join(reasons)
 
     # =========================================================================
@@ -2169,7 +2278,11 @@ def calculate_stop_target(
         "target_escalated": target_escalated,
         "escalation_reason": escalation_reason,
         "original_target": round(original_target, 2) if original_target else None,
-        "original_target_barrier": original_target_barrier,
+        "original_target_barrier": original_target_barrier.value if original_target_barrier else None,
+        # NEW: Target mode info
+        "target_mode": target_mode,
+        "target_score": target_score,
+        "score_reasons": score_reasons,
     }
 
 
@@ -2268,7 +2381,7 @@ class IntegratedAnalyzer:
         return False
 
     def analyze(self, candles: List, ema39: float, atr: float,
-                daily_atr: float = None, daily_ema20: float = None) -> Dict:
+                daily_atr: float = None, daily_ema20: float = None, cd_momentum : str = None ) -> Dict:
         """
         Complete integrated analysis - ALL logic here, no delegation.
 
@@ -2449,30 +2562,21 @@ class IntegratedAnalyzer:
         current_close = candles[-1].close
         ema20_blocks_long = False
         ema20_block_reasons = []
+
+        # Rule 1: Daily EMA20 hard block
+        # if daily_ema20 is not None and current_close < daily_ema20:
+        #     ema20_blocks_long = True
+        #     ema20_block_reasons.append(f"daily_ema20={daily_ema20:.2f}")
+        #     structure_allows_long = False
+        #     reasoning_chain.append(f"EMA20 HARD BLOCK: Price {current_close:.2f} < Daily EMA20 {daily_ema20:.2f}")
+
+        # Rule 2: 5-min candle EMA20 hard block (candle.ema20 attribute)
         candle_ema20 = getattr(candles[-1], 'ema20', None)
-
-        # Check if breakout context should override EMA20 block
-        # During strong breakouts, EMA20 lags price action - don't block
-        breakout_override = (
-                session_result.recommended_style == PhaseTradeStyle.AGGRESSIVE_BREAKOUT and
-                bar_result.impulse_analysis and
-                bar_result.impulse_analysis.is_strong_impulse and
-                session_result.adjusted_signal == EntrySignal.ENTER_LONG
-        )
-
-        # Apply EMA20 block only if NOT in breakout override context
         if candle_ema20 is not None and current_close < candle_ema20 and current_close < ema39 and self.bar_timeframe_minutes == 5:
-            if breakout_override:
-                reasoning_chain.append(
-                    f"EMA20 block OVERRIDDEN: Breakout + Strong Impulse "
-                    f"(price {current_close:.2f} vs EMA20 {candle_ema20:.2f})"
-                )
-            else:
-                ema20_blocks_long = True
-                ema20_block_reasons.append(f"candle_ema20={candle_ema20:.2f}")
-                structure_allows_long = False
-                reasoning_chain.append(
-                    f"EMA20 HARD BLOCK: Price {current_close:.2f} < 5min EMA20 {candle_ema20:.2f}")
+            ema20_blocks_long = True
+            ema20_block_reasons.append(f"candle_ema20={candle_ema20:.2f}")
+            structure_allows_long = False
+            reasoning_chain.append(f"EMA20 HARD BLOCK: Price {current_close:.2f} < 5min EMA20 {candle_ema20:.2f}")
 
         # 7. DETERMINE FINAL SIGNAL
         execute_now = False
@@ -2550,37 +2654,30 @@ class IntegratedAnalyzer:
                     blocked_by = "Structure blocks all directions"
                 reasoning_chain.append(f"NO TRADE: {blocked_by}")
 
-        # 8. CALCULATE STOPS/TARGETS (Session-Aware)
+        # 8. CALCULATE STOPS/TARGETS
         current_price = current_candle.close
 
-        # Get volume confirmation state
-        volume_confirmation_val = None
-        if bar_result.volume_analysis:
-            volume_confirmation_val = bar_result.volume_analysis.confirmation.value
-
-        # Get IB bias from session context
+        # Extract parameters for dynamic target selection
+        volume_conf = bar_result.volume_analysis.confirmation.value if bar_result.volume_analysis else None
+        setup_type_str = bar_result.setup.value if bar_result.setup else None
+        impulse_rva = bar_result.impulse_analysis.range_vs_atr if (bar_result.impulse_analysis and bar_result.impulse_analysis.is_impulse) else None
         ib_bias_val = None
         if session_ctx:
             ib_bias_val = session_ctx.directional_bias
-
         stop_target = calculate_stop_target(
             direction=direction if direction in ["long", "short"] else "none",
             current_price=current_price,
             barriers=structure.barrier_analysis.barriers,
             atr=current_atr,
             config=self.config,
-            # Session-aware parameters
-            session_style=session_ctx.recommended_style.value,
-            volume_confirmation=volume_confirmation_val,
+            session_style=session_result.recommended_style.value if session_result.recommended_style else None,
+            volume_confirmation=volume_conf,
             ib_bias=ib_bias_val,
+            setup_type=setup_type_str,
+            impulse_strength=impulse_rva,
+            cd_momentum=cd_momentum
         )
 
-        # Log target escalation if it occurred
-        if stop_target.get("target_escalated"):
-            reasoning_chain.append(
-                f"Target ESCALATED: {stop_target['original_target']:.2f} -> {stop_target['target_price']:.2f} "
-                f"({stop_target['escalation_reason']})"
-            )
 
         stop_price = bar_result.stop_price or stop_target["stop_price"]
         target_price = stop_target["target_price"]
@@ -2598,11 +2695,12 @@ class IntegratedAnalyzer:
                     risk_reward = round(reward / risk, 2)
 
         if stop_price and target_price:
+            # Log target escalation if it happened
+            if stop_target.get("target_escalated"):
+                reasoning_chain.append(f"Target ESCALATED: {stop_target['original_target']:.2f} -> {target_price:.2f} ({stop_target['escalation_reason']})")
             reasoning_chain.append(f"Stop: {stop_price:.2f} | Target: {target_price:.2f}")
-            reasoning_chain.append(
-                f"Stop barrier: {stop_target['stop_barrier']} | Target Barrier: {stop_target['target_barrier']}")
-            reasoning_chain.append(
-                f"trigger_price : {bar_result.trigger_price} | risk_reward: {risk_reward}")
+            reasoning_chain.append(f"Stop barrier: {stop_target['stop_barrier']} | Target Barrier: {stop_target['target_barrier']}")
+            reasoning_chain.append(f"trigger_price : {bar_result.trigger_price} | risk_reward: {risk_reward}")
 
         # 9. BUILD TRADE DECISION
         structure_permits = (direction == "long" and structure_allows_long) or \
@@ -2664,11 +2762,7 @@ class IntegratedAnalyzer:
             location_analysis=bar_result.location_analysis,
             two_bar_pattern=bar_result.two_bar_pattern,
             phase_style=session_result.recommended_style,
-            position_size_mult=session_result.position_size_mult,
-            target_escalated=stop_target.get("target_escalated", False),
-            escalation_reason=stop_target.get("escalation_reason"),
-            original_target=stop_target.get("original_target"),
-            original_target_barrier=stop_target.get("original_target_barrier"),
+            position_size_mult=session_result.position_size_mult
         )
 
         # 10. BUILD COMPREHENSIVE RESULT DICT
@@ -2742,10 +2836,6 @@ class IntegratedAnalyzer:
             "target_price": trade_decision.target_price,
             "long_targets": stop_target.get("long_targets", []),
             "short_targets": stop_target.get("short_targets", []),
-            "target_escalated": stop_target.get("target_escalated", False),
-            "escalation_reason": stop_target.get("escalation_reason"),
-            "original_target": stop_target.get("original_target"),
-            "original_target_barrier": stop_target.get("original_target_barrier"),
             "risk_reward": trade_decision.risk_reward,
             "blocked_by": trade_decision.blocked_by,
             "red_bar_blocks_long": red_bar_blocks_long,
@@ -2982,29 +3072,21 @@ def analyze_integrated(
     current_close = candles[-1].close
     ema20_blocks_long = False
     ema20_block_reasons = []
+
+    # Rule 1: Daily EMA20 hard block
+    # if daily_ema20 is not None and current_close < daily_ema20:
+    #     ema20_blocks_long = True
+    #     ema20_block_reasons.append(f"daily_ema20={daily_ema20:.2f}")
+    #     structure_allows_long = False
+    #     reasoning_chain.append(f"EMA20 HARD BLOCK: Price {current_close:.2f} < Daily EMA20 {daily_ema20:.2f}")
+
+    # Rule 2: 5-min candle EMA20 hard block (candle.ema20 attribute)
     candle_ema20 = getattr(candles[-1], 'ema20', None)
-
-    # Check if breakout context should override EMA20 block
-    # During strong breakouts, EMA20 lags price action - don't block
-    breakout_override = (
-            session_result.recommended_style == PhaseTradeStyle.AGGRESSIVE_BREAKOUT and
-            bar_result.impulse_analysis and
-            bar_result.impulse_analysis.is_strong_impulse and
-            session_result.adjusted_signal == EntrySignal.ENTER_LONG
-    )
-
-    # Apply EMA20 block only if NOT in breakout override context
     if candle_ema20 is not None and current_close < candle_ema20 and current_close < ema39 and bar_timeframe_minutes == 5:
-        if breakout_override:
-            reasoning_chain.append(
-                f"EMA20 block OVERRIDDEN: Breakout + Strong Impulse "
-                f"(price {current_close:.2f} vs EMA20 {candle_ema20:.2f})"
-            )
-        else:
-            ema20_blocks_long = True
-            ema20_block_reasons.append(f"candle_ema20={candle_ema20:.2f}")
-            structure_allows_long = False
-            reasoning_chain.append(f"EMA20 HARD BLOCK: Price {current_close:.2f} < 5min EMA20 {candle_ema20:.2f}")
+        ema20_blocks_long = True
+        ema20_block_reasons.append(f"candle_ema20={candle_ema20:.2f}")
+        structure_allows_long = False
+        reasoning_chain.append(f"EMA20 HARD BLOCK: Price {current_close:.2f} < 5min EMA20 {candle_ema20:.2f}")
 
     # 7. DETERMINE FINAL SIGNAL
     execute_now = False
@@ -3102,7 +3184,7 @@ def analyze_integrated(
         atr=current_atr,
         config=config,
         # Session-aware parameters
-        session_style=session_ctx.recommended_style.value,
+        session_style=session_result.recommended_style.value,
         volume_confirmation=volume_confirmation_val,
         ib_bias=ib_bias_val,
     )
