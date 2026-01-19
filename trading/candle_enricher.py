@@ -236,7 +236,7 @@ class CandleEnricher:
         norm = max(-1.0, min(1.0, diff / rng))
         return norm * (c.volume or 0.0)
 
-    def _calculate_delta_confidence_bar(self, c: Candle) -> float:
+    def _calculate_delta_confidence_bar(self, c: Candle) -> int:
         """
         Calculate per-bar confidence in delta estimate.
 
@@ -265,7 +265,8 @@ class CandleEnricher:
         if (c.body_frac or 0.0) > 0.7:
             confidence += 0.2
 
-        return min(1.0, confidence)
+        confidence = max(0.0, min(1.0, confidence))
+        return int(round(confidence * 100))
 
     # ==========================================================================
     # ENRICHMENT PRIMITIVES
@@ -547,8 +548,8 @@ class CandleEnricher:
             return
         for i in range(len(candles)):
             c = candles[i]
-            self._enrich_geometry(c)
-            self._enrich_delta_calculations(c)
+            self.enrich_geometry(c)
+            self.enrich_delta_calculations(c)
             self._enrich_volume_context(candles, i)
             self._enrich_volatility_context(c, candles=candles)
             self._enrich_cum_delta(candles, i)

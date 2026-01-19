@@ -646,7 +646,7 @@ class TradeDecision:
             return True, f"Long ready - execute{extra_str}"
 
         if self.entry_timing == "wait_trigger":
-            if trigger_as_now and self.risk_reward > 1.4:
+            if trigger_as_now and self.risk_reward > 1.4 and self.phase_style != PhaseTradeStyle.FADE_EXTREMES:
                 return True, "Long trigger hit - execute"
             price_str = f" @ {self.trigger_price:.2f}" if self.trigger_price else ""
             return False, f"Wait for long trigger{price_str}"
@@ -2061,12 +2061,22 @@ def calculate_stop_target(
     # Setup type factor (+1 reversal/breakout, -1 fade)
     if setup_type:
         setup_lower = setup_type.lower()
-        if any(s in setup_lower for s in ["reversal", "breakout", "continuation"]):
+        positive_setups = {
+            "pullback_long", "pullback_short",
+            "breakout_long", "breakout_short",
+            "reversal_long", "reversal_short",
+            "continuation_long", "continuation_short",
+            "two_bar_reversal_long", "two_bar_reversal_short"
+        }
+        negative_setups = {
+            "inside_bar_long", "inside_bar_short"
+        }
+        if setup_lower in positive_setups:
             target_score += 1
-            score_reasons.append("setup_strong+1")
-        elif any(s in setup_lower for s in ["fade", "inside_bar"]):
+            score_reasons.append(f"setup_{setup_lower}+1")
+        elif setup_lower in negative_setups:
             target_score -= 1
-            score_reasons.append("setup_weak-1")
+            score_reasons.append(f"setup_{setup_lower}-1")
 
     # Impulse strength factor (+1 if >= 1.5, -1 if < 1.0)
     if impulse_strength is not None:
@@ -2484,6 +2494,14 @@ class IntegratedAnalyzer:
             session_block_reason = session_result.modification_reason
             reasoning_chain.append(f"Session blocked: {session_block_reason}")
 
+        # NEW: Range exhaustion block for 15-min bars
+        if (self.bar_timeframe_minutes == 15
+                and num_bars > 20
+                and session_result.range_spent_pct > 80):
+            session_permits = False
+            session_block_reason = f"Range exhausted ({session_result.range_spent_pct:.0f}% spent, {num_bars} bars)"
+            reasoning_chain.append(f"Session blocked: Late session range exhaustion")
+
         # 4. VAH/VAL BREAK TRACKING (Early Session)
         current_close = candles[-1].close
         vah_broken = False
@@ -2678,8 +2696,17 @@ class IntegratedAnalyzer:
             cd_momentum=cd_momentum
         )
 
+        if self.bar_timeframe_minutes == 5:
+            stop_price = bar_result.stop_price or stop_target["stop_price"]
+        else:
+            stop_price = stop_target["stop_price"] or bar_result.stop_price
+        # Adjust stop for aggressive breakout style
+        if session_result.recommended_style.value == "aggressive_breakout":
+            if direction == "long":
+                stop_price = stop_price - (0.5 * current_atr)
+            elif direction == "short":
+                stop_price = stop_price + (0.5 * current_atr)
 
-        stop_price = bar_result.stop_price or stop_target["stop_price"]
         target_price = stop_target["target_price"]
         risk_reward = stop_target["risk_reward"]
         if risk_reward is None:
@@ -2993,6 +3020,14 @@ def analyze_integrated(
         session_permits = False
         session_block_reason = session_result.modification_reason
         reasoning_chain.append(f"Session blocked: {session_block_reason}")
+
+    # NEW: Range exhaustion block for 15-min bars
+    if (bar_timeframe_minutes == 15
+            and num_bars > 20
+            and session_result.range_spent_pct > 80):
+        session_permits = False
+        session_block_reason = f"Range exhausted ({session_result.range_spent_pct:.0f}% spent, {num_bars} bars)"
+        reasoning_chain.append(f"Session blocked: Late session range exhaustion")
 
     # 4. VAH/VAL BREAK TRACKING (Early Session)
     current_close = candles[-1].close

@@ -639,7 +639,6 @@ class SessionContextBuilder:
             ctx: Current session context
             candles: List of candles for the session
             idx: Current candle index
-            vwap: Current VWAP value (optional)
             ema39: Current EMA39 value (optional, for IB open zone)
             ema39_upper: Upper band value (optional, calculated if not provided)
             ema39_lower: Lower band value (optional, calculated if not provided)
@@ -1972,180 +1971,179 @@ def check_structure_allows_trade(ctx: SessionContext, direction: str,
 # USAGE EXAMPLE
 # =============================================================================
 
-if __name__ == "__main__":
-    from dataclasses import dataclass as dc
-
-
-    @dc
-    class MockCandle:
-        timestamp: str
-        open: float
-        high: float
-        low: float
-        close: float
-        range_vs_atr: float = 0.8
-
-
-    print("=" * 80)
-    print("SCENARIO 1: IB Opens BELOW Lower Band (Bearish Structure)")
-    print("=" * 80)
-
-    # Scenario: Session opens below EMA39 lower band (gap down / weak open)
-    candles_bearish = [
-        MockCandle("09:30", 95, 96, 94, 94.5, range_vs_atr=0.7),  # Opens at 95, below lower band
-        MockCandle("09:45", 94.5, 95.5, 94, 95, range_vs_atr=0.5),
-        MockCandle("10:00", 95, 95.5, 93, 93.5, range_vs_atr=0.8),
-        MockCandle("10:15", 93.5, 94.5, 93, 94, range_vs_atr=0.5),
-    ]
-
-    # EMA39 = 100, bands at 100 +/- 4.5 (1.5 * 3.0 ATR)
-    ema39 = 100.0
-    ema39_upper = 104.5
-    ema39_lower = 95.5  # Open at 95 is BELOW this!
-
-    vwap_falling = [96.0, 95.5, 95.0, 94.5]  # Falling VWAP confirms bearish
-
-    config = SessionConfig.orb_15min()
-    builder = SessionContextBuilder(config)
-
-    ctx = builder.create(
-        session_date="2025-01-15",
-        prior_close=100.0,  # Gap down from 100 to 95
-        daily_atr=3.0,
-        bar_timeframe_minutes=15
-    )
-
-    for i, c in enumerate(candles_bearish):
-        ctx = builder.update(
-            ctx, candles_bearish, i,
-            vwap=vwap_falling[i],
-            ema39=ema39 if i == 0 else None,  # Only pass on bar 0
-            ema39_upper=ema39_upper if i == 0 else None,
-            ema39_lower=ema39_lower if i == 0 else None,
-            prior_high=102.0 if i == 0 else None,
-            prior_low=99.0 if i == 0 else None
-        )
-
-        print(f"\nBar {i} ({c.timestamp}): O={c.open:.1f} C={c.close:.1f}")
-
-        if i == 0:
-            print(f"  IB Open Zone: {ctx.ib_open_zone} (bias: {ctx.ib_open_zone_bias})")
-            print(f"  Distance to EMA: {ctx.ib_open_distance_to_ema:.2f} ATR")
-            print(f"  Gap: {ctx.ib_open_gap_from_prior:.2f} ATR (true gap: {ctx.ib_open_is_true_gap})")
-
-        print(f"  VWAP Slope: {ctx.vwap_slope_bias} ({ctx.vwap_slope_strength:.0f}%)")
-
-        # Check combined structure
-        long_struct = check_structure_allows_trade(ctx, "long", "continuation")
-        short_struct = check_structure_allows_trade(ctx, "short", "continuation")
-
-        print(f"\n  Long:  {long_struct}")
-        print(f"  Short: {short_struct}")
-
-    print("\n" + "=" * 80)
-    print("SCENARIO 2: IB Opens in Upper Zone (Bullish Structure)")
-    print("=" * 80)
-
-    # Scenario: Session opens above EMA39 (strong open)
-    candles_bullish = [
-        MockCandle("09:30", 103, 104, 102.5, 103.5, range_vs_atr=0.5),  # Opens at 103, upper zone
-        MockCandle("09:45", 103.5, 105, 103, 104.5, range_vs_atr=0.7),
-        MockCandle("10:00", 104.5, 106, 104, 105.5, range_vs_atr=0.7),
-    ]
-
-    vwap_rising = [102.5, 103.0, 103.8]
-
-    builder2 = SessionContextBuilder(config)
-    ctx2 = builder2.create(
-        session_date="2025-01-15",
-        prior_close=101.0,
-        daily_atr=3.0,
-        bar_timeframe_minutes=15
-    )
-
-    for i, c in enumerate(candles_bullish):
-        ctx2 = builder2.update(
-            ctx2, candles_bullish, i,
-            vwap=vwap_rising[i],
-            ema39=100.0 if i == 0 else None,
-            ema39_upper=104.5 if i == 0 else None,
-            ema39_lower=95.5 if i == 0 else None
-        )
-
-        print(f"\nBar {i} ({c.timestamp}): O={c.open:.1f} C={c.close:.1f}")
-
-        if i == 0:
-            print(f"  IB Open Zone: {ctx2.ib_open_zone} (bias: {ctx2.ib_open_zone_bias})")
-
-        print(f"  VWAP Slope: {ctx2.vwap_slope_bias}")
-
-        long_struct = check_structure_allows_trade(ctx2, "long", "continuation")
-        short_struct = check_structure_allows_trade(ctx2, "short", "continuation")
-
-        print(f"  Long:  {long_struct}")
-        print(f"  Short: {short_struct}")
-
-    print("\n" + "=" * 80)
-    print("SCENARIO 3: IB Opens BELOW Lower Band but EXTENDED (Reversal Opportunity)")
-    print("=" * 80)
-
-    # Scenario: Big gap down, price extended - allow reversal longs
-    candles_extended = [
-        MockCandle("09:30", 92, 93, 91, 92.5, range_vs_atr=0.7),  # Opens way below
-        MockCandle("09:45", 92.5, 94, 92, 93.5, range_vs_atr=0.7),  # Bounce
-    ]
-
-    vwap_ext = [93.0, 93.5]
-
-    builder3 = SessionContextBuilder(config)
-    ctx3 = builder3.create(
-        session_date="2025-01-15",
-        prior_close=100.0,  # Big gap down
-        daily_atr=3.0,
-        bar_timeframe_minutes=15
-    )
-
-    for i, c in enumerate(candles_extended):
-        ctx3 = builder3.update(
-            ctx3, candles_extended, i,
-            vwap=vwap_ext[i],
-            ema39=100.0 if i == 0 else None,  # EMA at 100, price at 92 = extended
-        )
-
-        print(f"\nBar {i} ({c.timestamp}): O={c.open:.1f} C={c.close:.1f}")
-
-        if i == 0:
-            print(f"  IB Open Zone: {ctx3.ib_open_zone}")
-            print(f"  Distance to EMA: {ctx3.ib_open_distance_to_ema:.2f} ATR (EXTENDED!)")
-
-        # Test reversal vs continuation
-        long_cont = check_structure_allows_trade(ctx3, "long", "continuation")
-        long_rev = check_structure_allows_trade(ctx3, "long", "reversal")
-
-        print(f"  Long (continuation): {long_cont}")
-        print(f"  Long (reversal):     {long_rev}")
-
-    print("\n" + "=" * 80)
-    print("SUMMARY - IB Open Zone Trade Filtering")
-    print("=" * 80)
-    print("""
-    | IB Open Zone    | Long Quality | Short Quality | Notes                    |
-    |-----------------|--------------|---------------|--------------------------|
-    | above_upper     | x1.15 boost  | x0.70 penalty | Gap up - favor longs     |
-    | upper_to_ema    | x1.10 boost  | x0.85 penalty | Bullish zone             |
-    | at_ema          | x1.00        | x1.00         | Neutral                  |
-    | ema_to_lower    | x0.85 penalty| x1.10 boost   | Bearish zone             |
-    | below_lower     | x0.70 penalty| x1.15 boost   | Gap down - favor shorts  |
-
-    Combined with VWAP slope for multiplicative effect:
-    - IB below_lower + VWAP falling = Long blocked, Short x1.27 (1.15 * 1.10)
-    - IB upper_to_ema + VWAP rising = Long x1.21 (1.10 * 1.10), Short penalized
-    """)
-    print("\n" + "=" * 80)
-    print("FULL SESSION LOG")
-    print("=" * 80)
-
-    notes: List[str] = []
-    ctx.write_to(notes)
-    for line in notes:
-        print(line)
+# if __name__ == "__main__":
+    # from dataclasses import dataclass as dc
+    #
+    #
+    # @dc
+    # class MockCandle:
+    #     timestamp: str
+    #     open: float
+    #     high: float
+    #     low: float
+    #     close: float
+    #     range_vs_atr: float = 0.8
+    #
+    #
+    # print("=" * 80)
+    # print("SCENARIO 1: IB Opens BELOW Lower Band (Bearish Structure)")
+    # print("=" * 80)
+    #
+    # # Scenario: Session opens below EMA39 lower band (gap down / weak open)
+    # candles_bearish = [
+    #     MockCandle("09:30", 95, 96, 94, 94.5, range_vs_atr=0.7),  # Opens at 95, below lower band
+    #     MockCandle("09:45", 94.5, 95.5, 94, 95, range_vs_atr=0.5),
+    #     MockCandle("10:00", 95, 95.5, 93, 93.5, range_vs_atr=0.8),
+    #     MockCandle("10:15", 93.5, 94.5, 93, 94, range_vs_atr=0.5),
+    # ]
+    #
+    # # EMA39 = 100, bands at 100 +/- 4.5 (1.5 * 3.0 ATR)
+    # ema39 = 100.0
+    # ema39_upper = 104.5
+    # ema39_lower = 95.5  # Open at 95 is BELOW this!
+    #
+    # vwap_falling = [96.0, 95.5, 95.0, 94.5]  # Falling VWAP confirms bearish
+    #
+    # config = SessionConfig.orb_15min()
+    # builder = SessionContextBuilder(config)
+    #
+    # ctx = builder.create(
+    #     session_date="2025-01-15",
+    #     prior_close=100.0,  # Gap down from 100 to 95
+    #     daily_atr=3.0,
+    #     bar_timeframe_minutes=15
+    # )
+    #
+    # for i, c in enumerate(candles_bearish):
+    #     ctx = builder.update(
+    #         ctx, candles_bearish, i,
+    #         ema39=ema39 if i == 0 else None,  # Only pass on bar 0
+    #         ema39_upper=ema39_upper if i == 0 else None,
+    #         ema39_lower=ema39_lower if i == 0 else None,
+    #         prior_high=102.0 if i == 0 else None,
+    #         prior_low=99.0 if i == 0 else None
+    #     )
+    #
+    #     print(f"\nBar {i} ({c.timestamp}): O={c.open:.1f} C={c.close:.1f}")
+    #
+    #     if i == 0:
+    #         print(f"  IB Open Zone: {ctx.ib_open_zone} (bias: {ctx.ib_open_zone_bias})")
+    #         print(f"  Distance to EMA: {ctx.ib_open_distance_to_ema:.2f} ATR")
+    #         print(f"  Gap: {ctx.ib_open_gap_from_prior:.2f} ATR (true gap: {ctx.ib_open_is_true_gap})")
+    #
+    #     print(f"  VWAP Slope: {ctx.vwap_slope_bias} ({ctx.vwap_slope_strength:.0f}%)")
+    #
+    #     # Check combined structure
+    #     long_struct = check_structure_allows_trade(ctx, "long", "continuation")
+    #     short_struct = check_structure_allows_trade(ctx, "short", "continuation")
+    #
+    #     print(f"\n  Long:  {long_struct}")
+    #     print(f"  Short: {short_struct}")
+    #
+    # print("\n" + "=" * 80)
+    # print("SCENARIO 2: IB Opens in Upper Zone (Bullish Structure)")
+    # print("=" * 80)
+    #
+    # # Scenario: Session opens above EMA39 (strong open)
+    # candles_bullish = [
+    #     MockCandle("09:30", 103, 104, 102.5, 103.5, range_vs_atr=0.5),  # Opens at 103, upper zone
+    #     MockCandle("09:45", 103.5, 105, 103, 104.5, range_vs_atr=0.7),
+    #     MockCandle("10:00", 104.5, 106, 104, 105.5, range_vs_atr=0.7),
+    # ]
+    #
+    # vwap_rising = [102.5, 103.0, 103.8]
+    #
+    # builder2 = SessionContextBuilder(config)
+    # ctx2 = builder2.create(
+    #     session_date="2025-01-15",
+    #     prior_close=101.0,
+    #     daily_atr=3.0,
+    #     bar_timeframe_minutes=15
+    # )
+    #
+    # for i, c in enumerate(candles_bullish):
+    #     ctx2 = builder2.update(
+    #         ctx2, candles_bullish, i,
+    #         vwap=vwap_rising[i],
+    #         ema39=100.0 if i == 0 else None,
+    #         ema39_upper=104.5 if i == 0 else None,
+    #         ema39_lower=95.5 if i == 0 else None
+    #     )
+    #
+    #     print(f"\nBar {i} ({c.timestamp}): O={c.open:.1f} C={c.close:.1f}")
+    #
+    #     if i == 0:
+    #         print(f"  IB Open Zone: {ctx2.ib_open_zone} (bias: {ctx2.ib_open_zone_bias})")
+    #
+    #     print(f"  VWAP Slope: {ctx2.vwap_slope_bias}")
+    #
+    #     long_struct = check_structure_allows_trade(ctx2, "long", "continuation")
+    #     short_struct = check_structure_allows_trade(ctx2, "short", "continuation")
+    #
+    #     print(f"  Long:  {long_struct}")
+    #     print(f"  Short: {short_struct}")
+    #
+    # print("\n" + "=" * 80)
+    # print("SCENARIO 3: IB Opens BELOW Lower Band but EXTENDED (Reversal Opportunity)")
+    # print("=" * 80)
+    #
+    # # Scenario: Big gap down, price extended - allow reversal longs
+    # candles_extended = [
+    #     MockCandle("09:30", 92, 93, 91, 92.5, range_vs_atr=0.7),  # Opens way below
+    #     MockCandle("09:45", 92.5, 94, 92, 93.5, range_vs_atr=0.7),  # Bounce
+    # ]
+    #
+    # vwap_ext = [93.0, 93.5]
+    #
+    # builder3 = SessionContextBuilder(config)
+    # ctx3 = builder3.create(
+    #     session_date="2025-01-15",
+    #     prior_close=100.0,  # Big gap down
+    #     daily_atr=3.0,
+    #     bar_timeframe_minutes=15
+    # )
+    #
+    # for i, c in enumerate(candles_extended):
+    #     ctx3 = builder3.update(
+    #         ctx3, candles_extended, i,
+    #         vwap=vwap_ext[i],
+    #         ema39=100.0 if i == 0 else None,  # EMA at 100, price at 92 = extended
+    #     )
+    #
+    #     print(f"\nBar {i} ({c.timestamp}): O={c.open:.1f} C={c.close:.1f}")
+    #
+    #     if i == 0:
+    #         print(f"  IB Open Zone: {ctx3.ib_open_zone}")
+    #         print(f"  Distance to EMA: {ctx3.ib_open_distance_to_ema:.2f} ATR (EXTENDED!)")
+    #
+    #     # Test reversal vs continuation
+    #     long_cont = check_structure_allows_trade(ctx3, "long", "continuation")
+    #     long_rev = check_structure_allows_trade(ctx3, "long", "reversal")
+    #
+    #     print(f"  Long (continuation): {long_cont}")
+    #     print(f"  Long (reversal):     {long_rev}")
+    #
+    # print("\n" + "=" * 80)
+    # print("SUMMARY - IB Open Zone Trade Filtering")
+    # print("=" * 80)
+    # print("""
+    # | IB Open Zone    | Long Quality | Short Quality | Notes                    |
+    # |-----------------|--------------|---------------|--------------------------|
+    # | above_upper     | x1.15 boost  | x0.70 penalty | Gap up - favor longs     |
+    # | upper_to_ema    | x1.10 boost  | x0.85 penalty | Bullish zone             |
+    # | at_ema          | x1.00        | x1.00         | Neutral                  |
+    # | ema_to_lower    | x0.85 penalty| x1.10 boost   | Bearish zone             |
+    # | below_lower     | x0.70 penalty| x1.15 boost   | Gap down - favor shorts  |
+    #
+    # Combined with VWAP slope for multiplicative effect:
+    # - IB below_lower + VWAP falling = Long blocked, Short x1.27 (1.15 * 1.10)
+    # - IB upper_to_ema + VWAP rising = Long x1.21 (1.10 * 1.10), Short penalized
+    # """)
+    # print("\n" + "=" * 80)
+    # print("FULL SESSION LOG")
+    # print("=" * 80)
+    #
+    # notes: List[str] = []
+    # ctx.write_to(notes)
+    # for line in notes:
+    #     print(line)

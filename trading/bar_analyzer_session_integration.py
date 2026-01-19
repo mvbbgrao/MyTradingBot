@@ -190,9 +190,11 @@ def get_ib_position_info(ctx: SessionContext, current_price: float) -> IBPositio
             quality_penalty=1.0
         )
 
+
     ib_high = ctx.ib_high
     ib_low = ctx.ib_low
     ib_range = ib_high - ib_low
+    ib_mid = (ib_high + ib_low) / 2
 
     if ib_range <= 1e-9:
         return IBPositionInfo(
@@ -240,8 +242,12 @@ def get_ib_position_info(ctx: SessionContext, current_price: float) -> IBPositio
         quality_penalty = 1.0  # At edge - no penalty
     else:
         prefer_direction = "none"
-        avoid_direction = "none"
-        quality_penalty = 0.85  # In middle - penalize
+        if current_price > ib_mid:
+            avoid_direction = "short"
+        else:
+            avoid_direction = "long"
+
+        quality_penalty = 0.9  # In middle - penalize
 
     return IBPositionInfo(
         inside_ib=inside_ib,

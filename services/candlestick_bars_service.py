@@ -321,7 +321,7 @@ class CandleStickBarService:
                 "start": start_dt.isoformat(),
                 "end": end_dt.isoformat(),
                 "limit": 5,  # Only need first few bars
-                "adjustment": "raw",
+                "adjustment": "split",
                 "feed": "sip"
             }
 
@@ -390,7 +390,7 @@ class CandleStickBarService:
                 "start": start_dt.isoformat(),
                 "end": end_dt.isoformat(),
                 "limit": 5,
-                "adjustment": "raw",
+                "adjustment": "split",
                 "feed": "sip"
             }
 
@@ -633,7 +633,7 @@ class CandleStickBarService:
             'timeframe': timeframe,
             'start': dt_utc.isoformat(),
             'end': datetime.now(self.utc_tz).isoformat(),
-            'adjustment': 'raw',
+            'adjustment': 'split',
             'sort': 'asc'
         }
 
@@ -1048,7 +1048,7 @@ class CandleStickBarService:
             'timeframe': '1Min',
             'start': dt_utc.isoformat(),
             'end': datetime.now(self.utc_tz).isoformat(),
-            'adjustment': 'raw',
+            'adjustment': 'split',
             'sort': 'asc'
         }
 

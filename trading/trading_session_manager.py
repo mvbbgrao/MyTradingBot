@@ -29,7 +29,7 @@ from config.settings import (LAST_TRADING_DAY, TRADE_CONFIG_FILE, TRADERPOST_URL
 from data.models import TradeSide, TradePosition, MarketRegimeState
 from trading.bar_analyzer_enhanced import VolumeConfirmation, SetupType
 from trading.candle_enricher import CandleEnricher
-from trading.cum_delta_tracker import CDTracker, CDGateResult, CDState
+from trading.cum_delta_tracker import CDTracker, CDGateResult, CDState, VolumeSupport
 from trading.global_bias_filter import GlobalBiasFilter
 from trading.hybrid_adaptive_analyzer import HybridAnalysisResult, HybridAdaptiveAnalyzer, HybridConfig, \
     HybridAnalysisInput
@@ -225,6 +225,7 @@ class SymbolAgent:
             "confidence": decision.confidence,
             "effective_mmr": decision.effective_mmr,
             "intraday_mmr": decision.intraday_mmr,
+            "conviction": decision.conviction,
         }
 
     def _serialize_trade_decision(self, decision: TradeDecision) -> Dict[str, Any]:
@@ -385,6 +386,8 @@ class SymbolAgent:
 
         report_bag["b_ofs"]["etf"]["decision"] = self._serialize_ofs_decision(etf_ofa_decision)
         report_bag["b_ofs"]["etf"]["net_score"] = etf_ofs_score.net_score
+        report_bag["b_ofs"]["etf"]["long_score"] = etf_ofs_score.long_score
+        report_bag["b_ofs"]["etf"]["entry_quality_score"] = etf_ofs_score.entry_quality_score
 
         # ========== 7. Get Stock OFS results ==========
 
@@ -404,6 +407,8 @@ class SymbolAgent:
 
         report_bag["b_ofs"]["stock"]["decision"] = self._serialize_ofs_decision(stk_ofa_decision)
         report_bag["b_ofs"]["stock"]["net_score"] = stk_ofs_score.net_score
+        report_bag["b_ofs"]["stock"]["long_score"] = stk_ofs_score.long_score
+        report_bag["b_ofs"]["stock"]["entry_quality_score"] = stk_ofs_score.entry_quality_score
 
         # ========== 8. Global bias filter ==========
         global_bias_filter = GlobalBiasFilter(
@@ -516,19 +521,30 @@ class SymbolAgent:
         band_multiplier = 4.0
         if self.ib_analysis.bias == IBBias.STRONG_BULLISH and self.ib_candle.open > ema39 + 2 * atr and self.ib_candle.close < ema39 + 3.5 * atr:
             band_multiplier = 5
+        block_wait_trigger = False
+        if self.ib_analysis.bias in (IBBias.STRONG_BEARISH, IBBias.BEARISH) and current_5min_candle.close < self.daily_stats.ema20:# < self.daily_stats.ema39:
+            report_bag["outcome"]["action"] = "Hard blocked wait trigger"
+            report_bag["outcome"]["skip_reason"] = "IB bias bearish and price below Daily EMA20/39"
+            block_wait_trigger = True
+
         if len(today_15min_candles) >= 6:
             report_bag["session"]["timeframe_used"] = "15min"
             msc_config_15min = {'allow_ib_trades': True, 'session_config': 'orb_15min', 'band_multiplier': band_multiplier}
             report_bag["msc"]["config"] = msc_config_15min
-
+            cd_state = self.cd_tracker_15min.get_state()
             msc_analyzer_15min = self.get_or_create_analyzer(bar_timeframe_minutes=15, config=msc_config_15min)
-            msc_result = msc_analyzer_15min.analyze(today_15min_candles, ema39, atr, self.daily_stats.atr, cd_momentum=self.cd_tracker_15min.get_state().cd_momentum.value)
+            msc_result = msc_analyzer_15min.analyze(today_15min_candles, ema39, atr, self.daily_stats.atr, cd_momentum=cd_state.cd_momentum.value)
             msc_decision = msc_result["trade_decision"]
             adj_quality = msc_result.get("adjusted_quality")
+            if len(today_15min_candles) > 13 and  cd_state.volume_support ==VolumeSupport.VERY_WEAK:
+                report_bag["outcome"]["action"] = "Hard blocked wait trigger"
+                report_bag["outcome"]["skip_reason"] = "15min CD volume support very weak on extended session"
+                block_wait_trigger = True
+
             trade_gate_result = self.trade_gate.should_execute_long(
                 msc_decision, self.cd_tracker_15min.get_state(),
                 self.ib_analysis, candles_15min[-1].close,
-                self.ib_candle.open, adj_quality > 70, 50, etf_ofs_score, etf_ofa_decision, stk_ofs_score, stk_ofa_decision
+                self.ib_candle.open, (adj_quality > 70 and block_wait_trigger == False), 50, etf_ofs_score, etf_ofa_decision, stk_ofs_score, stk_ofa_decision
             )
             execute = trade_gate_result.execute
 
@@ -545,7 +561,7 @@ class SymbolAgent:
             trade_gate_result = self.trade_gate.should_execute_long(
                 msc_decision, self.cd_tracker.get_state(),
                 self.ib_analysis, candles_5min[-1].close,
-                self.ib_candle.open, adj_quality > 70, 50, etf_ofs_score, etf_ofa_decision, stk_ofs_score, stk_ofa_decision
+                self.ib_candle.open, (adj_quality > 70 and block_wait_trigger == False), 50, etf_ofs_score, etf_ofa_decision, stk_ofs_score, stk_ofa_decision
             )
             execute = trade_gate_result.execute
 
