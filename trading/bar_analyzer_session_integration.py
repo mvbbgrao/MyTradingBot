@@ -190,7 +190,6 @@ def get_ib_position_info(ctx: SessionContext, current_price: float) -> IBPositio
             quality_penalty=1.0
         )
 
-
     ib_high = ctx.ib_high
     ib_low = ctx.ib_low
     ib_range = ib_high - ib_low
@@ -682,6 +681,7 @@ class SessionAwareBarAnalyzer:
         if ctx.phase in [SessionPhase.STRONG_TREND, SessionPhase.BREAKOUT]:
             if final_prefer_direction == "long" and bar_result.signal == EntrySignal.WAIT_LONG:
                 if bar_result.setup_quality >= 60:
+                    # Could upgrade to ENTER if conditions are right
                     pass  # Keep conservative for now
             elif final_prefer_direction == "short" and bar_result.signal == EntrySignal.WAIT_SHORT:
                 if bar_result.setup_quality >= 60:
