@@ -122,35 +122,35 @@ class SessionFlowState:
     # -------------------------------------------------------------------------
     # Raw Values - Cumulative Delta
     # -------------------------------------------------------------------------
-    cumulative_delta: float = 0.0
-    cd_session_high: float = 0.0
-    cd_session_low: float = 0.0
-    bar_count: int = 0
+    cumulative_delta: float = 0.0          # Running CD for session
+    cd_session_high: float = 0.0           # Highest CD reached
+    cd_session_low: float = 0.0            # Lowest CD reached
+    bar_count: int = 0                     # Bars processed
 
     # -------------------------------------------------------------------------
-    # Session Extreme Tracking
+    # Session Extreme Tracking (OBJECTIVE - Key for gating)
     # -------------------------------------------------------------------------
-    cd_bars_since_session_low: int = 0
-    cd_bars_since_session_high: int = 0
-    cd_making_new_lows: bool = False
-    cd_making_new_highs: bool = False
+    cd_bars_since_session_low: int = 0     # Bars since CD made new low
+    cd_bars_since_session_high: int = 0    # Bars since CD made new high
+    cd_making_new_lows: bool = False       # Made new session low THIS bar
+    cd_making_new_highs: bool = False      # Made new session high THIS bar
 
     # -------------------------------------------------------------------------
-    # Recovery / Decline
+    # Recovery / Decline (OBJECTIVE - Key for gating)
     # -------------------------------------------------------------------------
-    cd_recovery_from_low_pct: float = 0.0
-    cd_decline_from_high_pct: float = 0.0
-    cd_position_in_range: float = 0.5
+    cd_recovery_from_low_pct: float = 0.0  # 0-100: how much recovered from low
+    cd_decline_from_high_pct: float = 0.0  # 0-100: how much declined from high
+    cd_position_in_range: float = 0.5      # 0 = at session low, 1 = at session high
 
     # -------------------------------------------------------------------------
     # Slope Analysis
     # -------------------------------------------------------------------------
-    cd_slope: float = 0.0
-    cd_slope_normalized: float = 0.0
+    cd_slope: float = 0.0                  # Raw slope value
+    cd_slope_normalized: float = 0.0       # Slope normalized by volume
     cd_slope_bias: CDSlopeBias = CDSlopeBias.FLAT
-    cd_slope_strength: float = 0.0
-    cd_slope_accelerating: bool = False
-    cd_slope_decelerating: bool = False
+    cd_slope_strength: float = 0.0         # 0-100
+    cd_slope_accelerating: bool = False    # Magnitude increasing
+    cd_slope_decelerating: bool = False    # Magnitude decreasing
 
     # -------------------------------------------------------------------------
     # Momentum
@@ -160,7 +160,7 @@ class SessionFlowState:
     # -------------------------------------------------------------------------
     # Confidence (from OFS if available)
     # -------------------------------------------------------------------------
-    cd_avg_confidence: float = 50.0
+    cd_avg_confidence: float = 50.0        # Average delta_confidence
 
     # =========================================================================
     # SESSION VOLUME TRACKING (rvol_cum_20)
@@ -179,22 +179,23 @@ class SessionFlowState:
     volume_support: VolumeSupport = VolumeSupport.NORMAL
     volume_trend: VolumeTrend = VolumeTrend.STABLE
 
-    # Volume flags
-    has_volume_commitment: bool = True
-    volume_surging: bool = False
-    volume_fading: bool = False
-    volume_supports_breakout: bool = True
+    # Volume flags (for quick checks)
+    has_volume_commitment: bool = True     # rvol_cum >= 1.0
+    volume_surging: bool = False           # rvol_cum >= 2.0
+    volume_fading: bool = False            # rvol_cum declining AND < 1.0
+    volume_supports_breakout: bool = True  # rvol_cum >= 1.2
 
     # =========================================================================
     # COMBINED FLOW ASSESSMENT
     # =========================================================================
 
     flow_quality: FlowQuality = FlowQuality.MODERATE
-    cd_volume_aligned: bool = True
+    cd_volume_aligned: bool = True         # CD direction supported by volume
 
-    bullish_flow: bool = False
-    bearish_flow: bool = False
-    divergent_flow: bool = False
+    # Specific alignment checks
+    bullish_flow: bool = False             # CD bullish + volume confirms
+    bearish_flow: bool = False             # CD bearish + volume confirms
+    divergent_flow: bool = False           # CD vs volume mismatch
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for logging."""
@@ -975,14 +976,14 @@ class SessionFlowGate:
 
         cd_exceptionally_bullish = (
                 state.cd_momentum == CDMomentum.STRONG_BUYING and
-                state.cd_slope_strength >= 80 and
+                state.cd_slope_strength >= 70 and
                 state.cd_making_new_highs and
                 direction == "long"
         )
 
         cd_exceptionally_bearish = (
                 state.cd_momentum == CDMomentum.STRONG_SELLING and
-                state.cd_slope_strength >= 80 and
+                state.cd_slope_strength >= 70 and
                 state.cd_making_new_lows and
                 direction == "short"
         )
@@ -1203,6 +1204,7 @@ class SessionFlowGate:
             volume_passed=True,
             volume_reason="Volume adequate",
         )
+
     # -------------------------------------------------------------------------
     # Combine
     # -------------------------------------------------------------------------
