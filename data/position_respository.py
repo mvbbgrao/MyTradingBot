@@ -4,7 +4,9 @@ import asyncpg
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import List, Optional, Dict, Any
-
+from config.settings import (
+    LAST_TRADING_DAY
+)
 import numpy as np
 
 from data.models import TradePosition, TradeSide, ExitReason
@@ -79,6 +81,7 @@ class TradePositionRepository:
             )
             await self._setup_database()
             self.logger.info("TradePositionRepository initialized with PostgreSQL")
+            self.logger.info(f"LAST TRADING DAY IN SETTINGS --- {LAST_TRADING_DAY} ")
         except Exception as e:
             self.logger.error(f"Failed to initialize repository: {e}")
             raise DatabaseConnectionError(f"Database initialization failed: {e}") from e

@@ -32,7 +32,7 @@ from data.position_respository import TradePositionRepository
 
 from config.settings import (
     DATABASE_PATH, API_KEY, API_SECRET, BASE_URL,
-    LOG_LEVEL, TRADERPOST_URL, TICKERS_FILE
+    LOG_LEVEL, TRADERPOST_URL, TICKERS_FILE, LAST_TRADING_DAY
 )
 
 
@@ -484,7 +484,7 @@ class TradingConsoleApplication:
 
             self.is_running = True
             self.logger.info("✅ All services started - Application running")
-
+            self.logger.info(f"LAST TRADING DAY IN SETTINGS --- {LAST_TRADING_DAY} ")
             # Keep main thread alive and responsive
             while not self.shutdown_event.is_set():
                 sleep(1)

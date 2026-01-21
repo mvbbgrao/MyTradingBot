@@ -3041,7 +3041,7 @@ class OrderFlowAnalyzer:
         scoring_notes = trade_score.notes if trade_score.notes else []
 
         # Determine raw direction from scores
-        if abs(net_score) < 5:
+        if abs(net_score) < 4:
             raw_direction = "none"
         elif net_score > 0:
             raw_direction = "long"

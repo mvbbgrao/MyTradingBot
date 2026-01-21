@@ -34,7 +34,7 @@ Key enhancements over original MarketStructureContext:
 - Phase-adjusted quality and signals
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
 from typing import List, Dict, Optional, Tuple
 from enum import Enum
 from datetime import datetime, date, time, timedelta
@@ -511,6 +511,7 @@ class TradeDecision:
     ib_complete: bool = False
     ib_extension: str = "none"
     range_spent_pct: float = 0.0
+    normalized_ib_range: float = 0.0
 
     # Enhanced analysis
     impulse_analysis: Optional[ImpulseAnalysis] = None
@@ -762,6 +763,55 @@ class TradeDecision:
         """Quick check if short is ready to execute now"""
         execute, _ = self.should_execute_short()
         return execute
+
+    def to_dict(self) -> dict:
+        """Serialize all fields of TradeDecision to a dict."""
+        return {
+            "structure_permits": self.structure_permits,
+            "session_permits": self.session_permits,
+            "session_phase": self.session_phase,
+            "direction": self.direction,
+            "entry_timing": self.entry_timing,
+            "session_block_reason": self.session_block_reason,
+            "execute_now": self.execute_now,
+            "action": self.action,
+            "structure_decision": self.structure_decision,
+            "session_decision": self.session_decision,
+            "bar_decision": self.bar_decision,
+            "trigger_price": self.trigger_price,
+            "stop_price": self.stop_price,
+            "target_price": self.target_price,
+            "stop_barrier": self.stop_barrier,
+            "target_barrier": self.target_barrier,
+            "risk_reward": self.risk_reward,
+            "rules_applied": self.rules_applied,
+            "blocked_by": self.blocked_by,
+            "exception_applied": self.exception_applied,
+            "setup": self.setup.value if self.setup else None,
+            "setup_quality": self.setup_quality,
+            "adjusted_quality": self.adjusted_quality,
+            "trend": self.trend.value if self.trend else None,
+            "bar_type": self.bar_type.value if self.bar_type else None,
+            "is_extended": self.is_extended,
+            "at_support": self.at_support,
+            "at_resistance": self.at_resistance,
+            "ib_high": self.ib_high,
+            "ib_low": self.ib_low,
+            "ib_complete": self.ib_complete,
+            "ib_extension": self.ib_extension,
+            "range_spent_pct": self.range_spent_pct,
+            "normalized_ib_range": self.normalized_ib_range,
+            "impulse_analysis": asdict(self.impulse_analysis) if self.impulse_analysis else None,
+            "volume_analysis": self.volume_analysis.to_dict() if self.volume_analysis else None,
+            "location_analysis": asdict(self.location_analysis) if self.location_analysis else None,
+            "two_bar_pattern": self.two_bar_pattern.to_dict() if self.two_bar_pattern else None,
+            "phase_style": self.phase_style.value if self.phase_style else None,
+            "position_size_mult": self.position_size_mult,
+            "target_escalated": self.target_escalated,
+            "escalation_reason": self.escalation_reason,
+            "original_target": self.original_target,
+            "original_target_barrier": self.original_target_barrier,
+        }
 
     def __str__(self) -> str:
         execute, direction, reason = self.should_execute()
@@ -1935,6 +1985,17 @@ class MarketStructureAnalyzer:
 # STOP/TARGET CALCULATION
 # =============================================================================
 
+"""
+Modified calculate_stop_target function with projected day high/low capping.
+
+Key changes:
+1. Added projected_day_low_min parameter for shorts
+2. For LONGS: Cap target at projected_day_high_max if target exceeds it
+3. For SHORTS: Cap target at projected_day_low_min if target goes below it
+4. Track capping in escalation_reason for logging
+"""
+
+
 def calculate_stop_target(
         direction: str,
         current_price: float,
@@ -1949,9 +2010,20 @@ def calculate_stop_target(
         setup_type: str = None,
         impulse_strength: float = None,
         cd_momentum: str = None,
+        range_expansion: bool = False,
+        range_spent_pct: float = None,
+        normalized_ib_range: float = None,
+        projected_day_high_min: float = 0.0,
+        projected_day_high_max: float = 0.0,
+        projected_day_low_min: float = 0.0,  # NEW: Added for shorts
+        projected_day_low_max: float = 0.0,  # NEW: Added for completeness
 ) -> Dict:
     """
     Calculate stop and target based on barriers with dynamic target selection.
+
+    NEW: Target capping at projected day extremes
+    - For longs: target_price will not exceed projected_day_high_max
+    - For shorts: target_price will not go below projected_day_low_min
 
     Target aggressiveness is determined by a scoring system:
     - STRONG mode: Skip weak barriers, aim for major barriers (yesterday_high, etc.)
@@ -1970,23 +2042,6 @@ def calculate_stop_target(
     - Score >= 3 → STRONG (min 1.0 ATR, skip weak barriers)
     - Score >= 1 → MODERATE (min 0.6 ATR)
     - Score < 1 → WEAK (min 0.3 ATR)
-
-    Args:
-        direction: "long" or "short"
-        current_price: Current close price
-        barriers: List of Barrier objects
-        atr: Current ATR
-        config: Configuration dict
-        session_style: PhaseTradeStyle value (e.g., "aggressive_breakout")
-        volume_confirmation: VolumeConfirmation value (e.g., "strong_confirm")
-        ib_bias: Directional bias from IB analysis (e.g., "strong_bullish")
-        setup_type: Setup type (e.g., "reversal_long", "breakout", "fade")
-        impulse_strength: Range vs ATR ratio (e.g., 1.5)
-        cd_momentum: CD momentum state (e.g., "strong_buying", "neutral")
-
-    Returns:
-        Dict with stop_price, target_price, barriers, risk_reward,
-        target_escalated flag, and escalation_reason
     """
     config = config or {}
     stop_buffer = atr * config.get('stop_buffer_atr_pct', 0.10)
@@ -2009,6 +2064,9 @@ def calculate_stop_target(
     if not barriers or direction not in ["long", "short"]:
         return empty_result
 
+    range_spent_pct = range_spent_pct if range_spent_pct is not None else 0.0
+    range_expansion = range_expansion if range_expansion is not None else False
+    is_conservative = (range_spent_pct > 50 and not range_expansion and normalized_ib_range > 0.4)
     # Build support/resistance lists (excluding IB high/low as direct barriers)
     # Store (price, BarrierType enum) tuples for type checking
     support = [
@@ -2041,7 +2099,8 @@ def calculate_stop_target(
     # Build barrier type sets based on their assigned strength
     WEAK_BARRIER_TYPES = {b.barrier_type for b in barriers if b.strength == BarrierStrength.WEAK}
     MODERATE_BARRIER_TYPES = {b.barrier_type for b in barriers if b.strength == BarrierStrength.MODERATE}
-    STRONG_BARRIER_TYPES = {b.barrier_type for b in barriers if b.strength in (BarrierStrength.STRONG, BarrierStrength.CONFIRMED)}
+    STRONG_BARRIER_TYPES = {b.barrier_type for b in barriers if
+                            b.strength in (BarrierStrength.STRONG, BarrierStrength.CONFIRMED)}
 
     # Calculate aggressiveness score
     target_score = 0
@@ -2058,7 +2117,7 @@ def calculate_stop_target(
         target_score -= 2
         score_reasons.append("vol_div-2")
 
-    # Setup type factor (+1 reversal/breakout, -1 fade)
+    # Setup type factor (+1 for specific setups, -1 for inside_bar/fade)
     if setup_type:
         setup_lower = setup_type.lower()
         positive_setups = {
@@ -2176,7 +2235,7 @@ def calculate_stop_target(
                 if skip_weak_barriers and barrier_type in WEAK_BARRIER_TYPES:
                     # Check if there's a strong barrier within reasonable range (2.5x distance)
                     has_better_target = False
-                    for j, (p2, bt2) in enumerate(resistance[i+1:], i+1):
+                    for j, (p2, bt2) in enumerate(resistance[i + 1:], i + 1):
                         if bt2 in STRONG_BARRIER_TYPES and (p2 - current_price) <= target_distance * 2.5:
                             has_better_target = True
                             break
@@ -2193,7 +2252,25 @@ def calculate_stop_target(
             target_price = resistance[target_idx][0]
             target_barrier = resistance[target_idx][1].value  # Convert enum to string
 
-            # Check if we escalated
+            # ================================================================
+            # NEW: Cap target at projected_day_high_max for LONGS
+            # ================================================================
+            projected_max = (projected_day_high_max if normalized_ib_range > 0.4 else max(projected_day_high_max, target_price ))
+            projected_day_high = projected_day_high_min if is_conservative else projected_max
+            if projected_day_high > 0 and target_price > projected_day_high and projected_day_high > current_price:
+                original_uncapped_target = target_price
+                original_uncapped_barrier = target_barrier
+                target_price = projected_day_high
+                target_barrier = f"projected_day_high(was:{original_uncapped_barrier})"
+                target_escalated = True
+                cap_reason = f"capped_at_projected_high={projected_day_high:.2f}(was:{original_uncapped_target:.2f})"
+
+                if escalation_reason:
+                    escalation_reason += f" | {cap_reason}"
+                else:
+                    escalation_reason = cap_reason
+
+            # Check if we escalated (due to barrier skipping)
             if target_idx > 0 or (skip_weak_barriers and original_target_barrier in WEAK_BARRIER_TYPES):
                 target_escalated = True
                 reasons = []
@@ -2206,7 +2283,11 @@ def calculate_stop_target(
                     reasons.append("ib_aligned")
                 reasons.append(f"min_dist={min_target_distance:.2f}")
                 reasons.append(f"orig={original_target:.2f}({original_target_barrier.value})")
-                escalation_reason = " | ".join(reasons)
+                base_escalation = " | ".join(reasons)
+                if escalation_reason:
+                    escalation_reason = f"{base_escalation} | {escalation_reason}"
+                else:
+                    escalation_reason = base_escalation
 
     elif direction == "short":
         # Stop: nearest resistance (unchanged)
@@ -2229,7 +2310,7 @@ def calculate_stop_target(
                 if skip_weak_barriers and barrier_type in WEAK_BARRIER_TYPES:
                     # Check if there's a strong barrier within reasonable range (2.5x distance)
                     has_better_target = False
-                    for j, (p2, bt2) in enumerate(support[i+1:], i+1):
+                    for j, (p2, bt2) in enumerate(support[i + 1:], i + 1):
                         if bt2 in STRONG_BARRIER_TYPES and (current_price - p2) <= target_distance * 2.5:
                             has_better_target = True
                             break
@@ -2246,7 +2327,23 @@ def calculate_stop_target(
             target_price = support[target_idx][0]
             target_barrier = support[target_idx][1].value  # Convert enum to string
 
-            # Check if we escalated
+            # ================================================================
+            # NEW: Cap target at projected_day_low_min for SHORTS
+            # ================================================================
+            projected_day_low = projected_day_low_max if is_conservative else projected_day_low_min
+            if projected_day_low > 0 and target_price < projected_day_low:
+                original_uncapped_target = target_price
+                original_uncapped_barrier = target_barrier
+                target_price = projected_day_low
+                target_barrier = f"projected_day_low(was:{original_uncapped_barrier})"
+                target_escalated = True
+                cap_reason = f"capped_at_projected_low={projected_day_low:.2f}(was:{original_uncapped_target:.2f})"  # FIXED
+                if escalation_reason:
+                    escalation_reason += f" | {cap_reason}"
+                else:
+                    escalation_reason = cap_reason
+
+            # Check if we escalated (due to barrier skipping)
             if target_idx > 0 or (skip_weak_barriers and original_target_barrier in WEAK_BARRIER_TYPES):
                 target_escalated = True
                 reasons = []
@@ -2259,7 +2356,11 @@ def calculate_stop_target(
                     reasons.append("ib_aligned")
                 reasons.append(f"min_dist={min_target_distance:.2f}")
                 reasons.append(f"orig={original_target:.2f}({original_target_barrier.value})")
-                escalation_reason = " | ".join(reasons)
+                base_escalation = " | ".join(reasons)
+                if escalation_reason:
+                    escalation_reason = f"{base_escalation} | {escalation_reason}"
+                else:
+                    escalation_reason = base_escalation
 
     # =========================================================================
     # CALCULATE RISK/REWARD
@@ -2693,19 +2794,28 @@ class IntegratedAnalyzer:
             ib_bias=ib_bias_val,
             setup_type=setup_type_str,
             impulse_strength=impulse_rva,
-            cd_momentum=cd_momentum
+            cd_momentum=cd_momentum,
+            range_expansion =session_ctx.range_expansion,
+            range_spent_pct=session_ctx.range_spent_pct,
+            normalized_ib_range=session_ctx.normalized_ib_range,
+            projected_day_high_min=session_ctx.projected_day_high_min,
+            projected_day_high_max=session_ctx.projected_day_high_max,
+            projected_day_low_min=session_ctx.projected_day_low_min,
+            projected_day_low_max=session_ctx.projected_day_low_max
+
         )
 
         if self.bar_timeframe_minutes == 5:
             stop_price = bar_result.stop_price or stop_target["stop_price"]
         else:
             stop_price = stop_target["stop_price"] or bar_result.stop_price
-        # Adjust stop for aggressive breakout style
-        if session_result.recommended_style.value == "aggressive_breakout":
+
+        if session_result.recommended_style.value == "aggressive_breakout" :
             if direction == "long":
                 stop_price = stop_price - (0.5 * current_atr)
             elif direction == "short":
                 stop_price = stop_price + (0.5 * current_atr)
+
 
         target_price = stop_target["target_price"]
         risk_reward = stop_target["risk_reward"]
@@ -2784,6 +2894,7 @@ class IntegratedAnalyzer:
             ib_complete=session_result.ib_complete,
             ib_extension=session_result.current_ib_extension,
             range_spent_pct=session_result.range_spent_pct,
+            normalized_ib_range=session_ctx.normalized_ib_range,
             impulse_analysis=bar_result.impulse_analysis,
             volume_analysis=bar_result.volume_analysis,
             location_analysis=bar_result.location_analysis,

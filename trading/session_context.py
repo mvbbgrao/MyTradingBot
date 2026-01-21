@@ -16,9 +16,9 @@ Key VWAP Slope Concepts:
 - Decelerating: Slope magnitude decreasing (momentum waning)
 - Alignment: VWAP slope matches session directional bias
 """
-
+import math
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Literal
 from enum import Enum
 from datetime import datetime, time
 
@@ -161,7 +161,11 @@ class SessionContext:
     recent_bar_range: float = 0.0  # Recent N bars avg range
     range_expansion: bool = False  # Recent range > avg
     range_contraction: bool = False  # Recent range < avg * 0.7
-
+    normalized_ib_range: float = 0.0  # IB range / daily_atr
+    projected_day_high_min: float = 0.0
+    projected_day_high_max: float = 0.0
+    projected_day_low_min: float = 0.0
+    projected_day_low_max: float = 0.0
     # =========================================================================
     # IMPULSE & MOVEMENT TRACKING
     # =========================================================================
@@ -735,6 +739,9 @@ class SessionContextBuilder:
                     ext = (ctx.ib_low - c.low) / ctx.daily_atr
                     ctx.max_extension_from_ib = max(ctx.max_extension_from_ib, ext)
 
+        if ctx.ib_complete and ctx.lod and ctx.hod:
+            self.update_projected_day_range(ctx)
+
         # =====================================================================
         # IMPULSE TRACKING
         # =====================================================================
@@ -873,6 +880,55 @@ class SessionContextBuilder:
 
         self._prev_close = c.close
         return ctx
+
+    def update_projected_day_range(self, ctx: SessionContext,
+                                   F: float = 0.4,  # ~2.5× target floor
+                                   k_min: int = 2,
+                                   k_max: int = 3,
+                                   atr_floor_mult: float = 1.3,
+                                   buffer_mode: Literal["ib_frac", "none"] = "ib_frac",
+                                   ib_buffer_frac: float = 0.02):
+
+        """
+            Calculate both projected high and low ranges in one call.
+
+            Returns:
+                dict with keys:
+                - projected_day_high_min, projected_day_high_max (for capping long targets)
+                - projected_day_low_min, projected_day_low_max (for capping short targets)
+
+            """
+        low_of_day = ctx.lod
+        high_of_day = ctx.hod
+        daily_atr = ctx.daily_atr
+        ib_candle_high = ctx.ib_high
+        ib_candle_low = ctx.ib_low
+        ib_r = max(ib_candle_high - ib_candle_low, 0.0)
+        if daily_atr <= 0 or ib_r <= 0:
+            return
+        ctx.normalized_ib_range = ib_r / daily_atr
+        # Floor the IB to avoid tiny IB explosion
+        ib_floor = max(ib_r, F * daily_atr)
+
+        # Calculate k multiplier
+        k_raw = daily_atr / ib_floor
+        k = math.floor(k_raw + 0.25)
+        k = max(k_min, min(k_max, k))
+
+        # Buffer
+        buffer = (ib_buffer_frac * ib_floor) if buffer_mode == "ib_frac" else 0.0
+
+        # Project HIGH (upward from low_of_day)
+        proj_high_ib = low_of_day + k * ib_floor + buffer
+        proj_high_atr = low_of_day + atr_floor_mult * daily_atr
+        ctx.projected_day_high_min = min(proj_high_ib, proj_high_atr)
+        ctx.projected_day_high_max = max(proj_high_ib, proj_high_atr)
+
+        # Project LOW (downward from high_of_day)
+        proj_low_ib = high_of_day - k * ib_floor - buffer
+        proj_low_atr = high_of_day - atr_floor_mult * daily_atr
+        ctx.projected_day_low_min = min(proj_low_ib, proj_low_atr)
+        ctx.projected_day_low_max = max(proj_low_ib, proj_low_atr)
 
     def _calculate_vwap_slope(self, ctx: SessionContext) -> None:
         """

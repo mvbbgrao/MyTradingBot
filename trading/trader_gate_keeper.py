@@ -239,13 +239,13 @@ class TradeGate:
     # -------------------------------------------------------------------------
     # Robustness additions (internal only)
     # -------------------------------------------------------------------------
-    CD_MULT_FLOOR,  CD_MULT_CEIL  = 0.85, 1.15
+    CD_MULT_FLOOR, CD_MULT_CEIL = 0.85, 1.15
     OFS_MULT_FLOOR, OFS_MULT_CEIL = 0.80, 1.20
-    IB_MULT_FLOOR,  IB_MULT_CEIL  = 0.85, 1.10
+    IB_MULT_FLOOR, IB_MULT_CEIL = 0.85, 1.10
 
-    CD_POINTS_MAX  = 25
+    CD_POINTS_MAX = 25
     OFS_POINTS_MAX = 25
-    IB_POINTS_MAX  = 15
+    IB_POINTS_MAX = 15
 
     # Soft threshold bump when MMR warning active (instead of jumping to 70)
     MMR_THRESHOLD_BUMP = 8
@@ -485,6 +485,7 @@ class TradeGate:
         # ---------------------------------------------------------------------
         # PART B: OFSDecision checks (regime/flow context)
         # ---------------------------------------------------------------------
+        energy = float(getattr(ofs_decision, "flow_energy", 50) or 50)
         if ofs_decision is not None:
             effective_mmr = getattr(ofs_decision, "effective_mmr", None)
 
@@ -550,7 +551,6 @@ class TradeGate:
                     reasons.append("flow confirms ✓")
 
             # Flow energy
-            energy = float(getattr(ofs_decision, "flow_energy", 50) or 50)
             if energy > 60:
                 mult *= cls.OFS_STRONG_ENERGY_BONUS
                 reasons.append(f"strong energy {energy:.0f} (+{(cls.OFS_STRONG_ENERGY_BONUS-1)*100:.0f}%)")
@@ -633,6 +633,19 @@ class TradeGate:
                 elif stock_energy < 30 and etf_energy > 50:
                     mult *= 0.96
                     reasons.append(f"stock energy {stock_energy:.0f} << ETF {etf_energy:.0f}")
+            if stock_mmr == "DEFENSIVE_CHOP_RISK" and stock_intraday_mmr not in ("MOMENTUM_DOWN", "TREND_DOWN") :
+                if stock_flow is not None and stock_flow == "neutral":
+                    hard_block = True
+                    hard_block_reason = (
+                        f"Stock in CHOP_RISK with Flow direction Neutral "
+                    )
+                if stock_flow_energy is not None and energy is not None:
+                    if stock_flow_energy < 0.75* energy:
+                        hard_block = True
+                        hard_block_reason = (
+                            f"Stock in CHOP_RISK with Flow energy {stock_flow_energy:.0f} << ETF {energy:.0f} "
+                        )
+
 
             # Stock exhaustion
             if stock_exhaustion is not None and float(stock_exhaustion or 0) > 25:
@@ -1250,251 +1263,3 @@ class TradeGateKeeper:
             stock_ofs_score=stock_ofs_score,
             stock_ofs_decision=stock_ofs_decision
         )
-
-
-# def test_ofs_gate_integration():
-#     """
-#     Integration test for OFS gate logic.
-#     Tests various scenarios with mock OFS score and decision objects.
-#     """
-#     from dataclasses import dataclass
-#
-#     # Mock OFS score class
-#     @dataclass
-#     class MockOFSScore:
-#         entry_quality_score: float = 50.0
-#         long_score: float = 50.0
-#         short_score: float = 50.0
-#         net_score: float = 0.0
-#         confidence: float = 60.0
-#
-#     # Mock OFS decision class
-#     @dataclass
-#     class MockOFSDecision:
-#         effective_mmr: str = "TREND_NEUTRAL"
-#         flow_direction: str = "neutral"
-#         flow_energy: float = 50.0
-#         exhaustion_score: float = 0.0
-#         conviction: str = "medium"
-#
-#     print("\n" + "=" * 80)
-#     print("OFS GATE INTEGRATION TESTS")
-#     print("=" * 80)
-#
-#     test_cases = [
-#         # Test 1: Strong bullish setup
-#         # {
-#         #     "name": "Strong Bullish - All Aligned",
-#         #     "direction": "long",
-#         #     "base_quality": 100.0,
-#         #     "ofs_score": MockOFSScore(
-#         #         entry_quality_score=80,
-#         #         long_score=48.0,
-#         #         short_score=30.0,
-#         #         net_score=18.0,
-#         #         confidence=100.0
-#         #     ),
-#         #     "ofs_decision": MockOFSDecision(
-#         #         effective_mmr="DEFENSIVE_CHOP_RISK",
-#         #         flow_direction="bull",
-#         #         flow_energy=42.56,
-#         #         exhaustion_score=12.0,
-#         #         conviction="high"
-#         #     ),
-#         #     "stock_ofs_score": None,
-#         #     "stock_ofs_decision": None
-#         # },
-#         #
-#         # # Test 2: CHOP risk scenario
-#         # {
-#         #     "name": "CHOP Risk - Low Quality",
-#         #     "direction": "long",
-#         #     "base_quality": 70.0,
-#         #     "ofs_score": MockOFSScore(
-#         #         entry_quality_score=35.0,
-#         #         long_score=40.0,
-#         #         short_score=38.0,
-#         #         net_score=2.0,
-#         #         confidence=45.0
-#         #     ),
-#         #     "ofs_decision": MockOFSDecision(
-#         #         effective_mmr="DEFENSIVE_CHOP_RISK",
-#         #         flow_direction="neutral",
-#         #         flow_energy=35.0,
-#         #         exhaustion_score=15.0,
-#         #         conviction="none"
-#         #     ),
-#         #     "stock_ofs_score": None,
-#         #     "stock_ofs_decision": None
-#         # },
-#         #
-#         # # Test 3: Momentum opposing trade
-#         # {
-#         #     "name": "Momentum Down vs Long",
-#         #     "direction": "long",
-#         #     "base_quality": 80.0,
-#         #     "ofs_score": MockOFSScore(
-#         #         entry_quality_score=55.0,
-#         #         long_score=48.0,
-#         #         short_score=52.0,
-#         #         net_score=-4.0,
-#         #         confidence=60.0
-#         #     ),
-#         #     "ofs_decision": MockOFSDecision(
-#         #         effective_mmr="MOMENTUM_DOWN",
-#         #         flow_direction="bear",
-#         #         flow_energy=55.0,
-#         #         exhaustion_score=8.0,
-#         #         conviction="medium"
-#         #     ),
-#         #     "stock_ofs_score": None,
-#         #     "stock_ofs_decision": None
-#         # },
-#
-#         # Test 4: Stock divergence - Stock strong, ETF weak
-#         {
-#             "name": "Stock Divergence - Strong Stock",
-#             "direction": "long",
-#             "base_quality": 100.0,
-#             "ofs_score": MockOFSScore(
-#                 entry_quality_score=70.0,
-#                 long_score=24,
-#                 short_score=6,
-#                 net_score=18,
-#                 confidence=84.0
-#             ),
-#             "ofs_decision": MockOFSDecision(
-#                 effective_mmr="DEFENSIVE_CHOP_RISK",
-#                 flow_direction="bull",
-#                 flow_energy=42.0,
-#                 exhaustion_score=12.0,
-#                 conviction="high"
-#             ),
-#             "stock_ofs_score": MockOFSScore(
-#                 entry_quality_score=70.0,
-#                 long_score=52.0,
-#                 short_score=30.0,
-#                 net_score=22.0,
-#                 confidence=100
-#             ),
-#             "stock_ofs_decision": MockOFSDecision(
-#                 effective_mmr="ROTATION_OR_BALANCE",
-#                 flow_direction="bull",
-#                 flow_energy=54.0,
-#                 exhaustion_score=20.0,
-#                 conviction="high"
-#             )
-#         },
-#
-#         # Test 5: Hard block scenario - Both weak + low confidence
-#         {
-#             "name": "Hard Block - ETF & Stock Weak",
-#             "direction": "long",
-#             "base_quality": 60.0,
-#             "ofs_score": MockOFSScore(
-#                 entry_quality_score=30.0,
-#                 long_score=20.0,
-#                 short_score=25.0,
-#                 net_score=-5.0,
-#                 confidence=40.0
-#             ),
-#             "ofs_decision": MockOFSDecision(
-#                 effective_mmr="DEFENSIVE_CHOP_RISK",
-#                 flow_direction="bear",
-#                 flow_energy=30.0,
-#                 exhaustion_score=20.0,
-#                 conviction="none"
-#             ),
-#             "stock_ofs_score": MockOFSScore(
-#                 entry_quality_score=25.0,
-#                 long_score=22.0,
-#                 short_score=28.0,
-#                 net_score=-6.0,
-#                 confidence=35.0
-#             ),
-#             "stock_ofs_decision": MockOFSDecision(
-#                 effective_mmr="DEFENSIVE_CHOP_RISK",
-#                 flow_direction="bear",
-#                 flow_energy=28.0,
-#                 exhaustion_score=22.0,
-#                 conviction="none"
-#             )
-#         },
-#
-#         # # Test 6: Short setup - Strong bearish
-#         # {
-#         #     "name": "Strong Bearish - Short Setup",
-#         #     "direction": "short",
-#         #     "base_quality": 78.0,
-#         #     "ofs_score": MockOFSScore(
-#         #         entry_quality_score=60.0,
-#         #         long_score=25.0,
-#         #         short_score=58.0,
-#         #         net_score=-15.0,
-#         #         confidence=72.0
-#         #     ),
-#         #     "ofs_decision": MockOFSDecision(
-#         #         effective_mmr="MOMENTUM_DOWN",
-#         #         flow_direction="bear",
-#         #         flow_energy=68.0,
-#         #         exhaustion_score=3.0,
-#         #         conviction="high"
-#         #     ),
-#         #     "stock_ofs_score": None,
-#         #     "stock_ofs_decision": None
-#         # },
-#         #
-#         # # Test 7: No OFS data
-#         # {
-#         #     "name": "No OFS Data",
-#         #     "direction": "long",
-#         #     "base_quality": 70.0,
-#         #     "ofs_score": None,
-#         #     "ofs_decision": None,
-#         #     "stock_ofs_score": None,
-#         #     "stock_ofs_decision": None
-#         # }
-#     ]
-#
-#     # Run tests
-#     for i, test in enumerate(test_cases, 1):
-#         print(f"\n{'-' * 80}")
-#         print(f"Test {i}: {test['name']}")
-#         print(f"{'-' * 80}")
-#         print(f"Direction: {test['direction'].upper()}")
-#         print(f"Base Quality: {test['base_quality']:.1f}")
-#
-#         passed, mult, reason, flow_aligned, mmr_warning = TradeGate._apply_ofs_gate(
-#             ofs_score=test['ofs_score'],
-#             ofs_decision=test['ofs_decision'],
-#             direction=test['direction'],
-#             base_quality=test['base_quality'],
-#             stock_ofs_score=test.get('stock_ofs_score'),
-#             stock_ofs_decision=test.get('stock_ofs_decision')
-#         )
-#
-#         print(f"\nResults:")
-#         print(f"  Passed: {passed}")
-#         print(f"  Multiplier: {mult:.3f} ({(mult - 1) * 100:+.1f}%)")
-#         print(f"  Flow Aligned: {flow_aligned}")
-#         print(f"  MMR Warning: {mmr_warning}")
-#         print(f"  Reason: {reason}")
-#
-#         # Calculate impact on quality
-#         adjusted_quality = test['base_quality'] * mult
-#         quality_change = adjusted_quality - test['base_quality']
-#         print(f"\nQuality Impact:")
-#         print(f"  Before: {test['base_quality']:.1f}")
-#         print(f"  After: {adjusted_quality:.1f} ({quality_change:+.1f})")
-#
-#         if not passed:
-#             print(f"\n  ⚠️  HARD BLOCKED")
-#
-#     print(f"\n{'=' * 80}")
-#     print("OFS GATE INTEGRATION TESTS COMPLETE")
-#     print(f"{'=' * 80}\n")
-#
-#
-# if __name__ == "__main__":
-#     # Run integration tests
-#     test_ofs_gate_integration()

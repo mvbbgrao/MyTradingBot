@@ -227,6 +227,17 @@ class VolumeAnalysis:
         notes.append(f"{p}confirmation={self.confirmation.value} score={self.confirmation_score:.1f}")
         notes.append(f"{p}rvol={self.rvol:.2f} vol_z={self.vol_z:.2f} expanding={self.volume_expanding}")
         notes.append(f"{p}delta_dir={self.delta_direction} delta_conf={self.delta_confidence:.1f} aligned={self.delta_aligned}")
+    def to_dict(self) -> dict:
+        return {
+            "confirmation": self.confirmation.value,
+            "rvol": self.rvol,
+            "vol_z": self.vol_z,
+            "delta_direction": self.delta_direction,
+            "delta_confidence": self.delta_confidence,
+            "volume_expanding": self.volume_expanding,
+            "delta_aligned": self.delta_aligned,
+            "confirmation_score": self.confirmation_score,
+        }
 
 
 # =============================================================================
@@ -418,6 +429,18 @@ class TwoBarAnalysis:
         invalid_str = f"{self.invalidation_price:.2f}" if self.invalidation_price else "none"
         notes.append(f"{p}trigger={trigger_str} invalidation={invalid_str}")
         notes.append(f"{p}at_key_level={self.at_key_level} with_volume={self.with_volume}")
+    def to_dict(self) -> dict:
+        return {
+            "pattern": self.pattern.value,
+            "direction": self.direction,
+            "strength": self.strength,
+            "first_bar_type": self.first_bar_type.value,
+            "second_bar_type": self.second_bar_type.value,
+            "trigger_price": self.trigger_price,
+            "invalidation_price": self.invalidation_price,
+            "at_key_level": self.at_key_level,
+            "with_volume": self.with_volume,
+        }
 
 
 # =============================================================================

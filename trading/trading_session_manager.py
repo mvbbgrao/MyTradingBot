@@ -39,7 +39,7 @@ from trading.market_structure_context import TradeDecision
 from trading.order_flow_models import TradeabilityConfig, OFSDecision
 from trading.profile_width import analyze_profile_width, ProfileWidth
 from trading.trader_gate_keeper import TradeGate
-from trading.pending_setup_tracker import PendingSetupTracker, TriggerResult
+from trading.pending_setup_tracker import PendingSetupTracker, TriggerResult, PendingSetup, PendingSetupState
 
 
 @dataclass
@@ -47,6 +47,7 @@ class TradeConfig:
     confidence: float
     entry_quality: int
     signal_strength: int
+    mode: str
     stop_trade: bool
     risk_reward_ratio: float
     max_position_size: int
@@ -54,6 +55,7 @@ class TradeConfig:
     position_upper_bound: int
     position_lower_bound: int
     risk_amount: int
+    risk_amount_multiplier:float
     max_risk_amount: int
     adx_ignore_candles: int
     ema39_vwap_bands_check: bool
@@ -104,6 +106,7 @@ class SymbolAgent:
 
     def __init__(self, symbol: str, session_date: date, order_execution_service: OrderExecutionService = None,
                  candlestick_service: CandleStickBarService = None, position_repository:TradePositionRepository = None):
+        self.trade_config = None
         self.symbol = symbol
         self.etf = None
         self.date = session_date
@@ -400,7 +403,7 @@ class SymbolAgent:
         stk_ofs_result = await asyncio.to_thread(
             self.get_ofs_result,
             self.symbol, candles_15min, candles_1min, candles_5min, self.ib_candle,
-            self.prev_daily_stats, True
+            self.prev_daily_stats, True if self.trade_config.mode == "aggressive" else False
         )
         stk_ofa_decision: OFSDecision = stk_ofs_result.decision
         stk_ofs_score = stk_ofs_result.score
@@ -536,6 +539,7 @@ class SymbolAgent:
             msc_result = msc_analyzer_15min.analyze(today_15min_candles, ema39, atr, self.daily_stats.atr, cd_momentum=cd_state.cd_momentum.value)
             msc_decision = msc_result["trade_decision"]
             adj_quality = msc_result.get("adjusted_quality")
+            report_bag["msc"]["trade_decision"] = msc_decision.to_dict()
             if len(today_15min_candles) > 13 and  cd_state.volume_support ==VolumeSupport.VERY_WEAK:
                 report_bag["outcome"]["action"] = "Hard blocked wait trigger"
                 report_bag["outcome"]["skip_reason"] = "15min CD volume support very weak on extended session"
@@ -558,6 +562,7 @@ class SymbolAgent:
             msc_result = msc_analyzer_5min.analyze(today_5min_candles, ema39, atr, self.daily_stats.atr, cd_momentum=self.cd_tracker_15min.get_state().cd_momentum.value)
             msc_decision = msc_result["trade_decision"]
             adj_quality = msc_result.get("adjusted_quality")
+            report_bag["msc"]["trade_decision"] = msc_decision.to_dict()
             trade_gate_result = self.trade_gate.should_execute_long(
                 msc_decision, self.cd_tracker.get_state(),
                 self.ib_analysis, candles_5min[-1].close,
@@ -723,7 +728,7 @@ class SymbolAgent:
         try:
             setup_enum = SetupType(setup_type_str.lower())
         except ValueError:
-            setup_enum = SetupType.UNKNOWN
+            setup_enum = SetupType.NONE
 
         # Calculate R:R
         if setup.direction == "long":
@@ -945,6 +950,8 @@ class SymbolAgent:
 
         initial_stop_loss = stop_loss
         take_profit = target_price
+        if self.trade_config.risk_amount_multiplier != 1:
+            quantity = self.trade_config.risk_amount * self.trade_config.risk_amount_multiplier / (trigger_price - stop_loss)
         position_size_rounded = round(quantity / 100) * 100
         final_size = max(self.trade_config.min_position_size, position_size_rounded) if quantity > 0 else 0
 
@@ -1129,3 +1136,36 @@ class TradingSessionManager:
         """Get all active sessions."""
         self._check_daily_reset()
         return self._sessions.copy()
+
+# =============================================================================
+# EXAMPLE USAGE
+# =============================================================================
+
+if __name__ == "__main__":
+
+    setup = PendingSetup(
+        setup_id="abcd1234",
+        setup_type="breakout_long",
+        direction="long",
+        trigger_price=100.0,
+        stop_price=98.0,
+        target_price=105.0,
+        long_targets=[105.0, 110.0],
+        created_bar_idx=42,
+        setup_quality=8.5,
+        reason="Test setup for demonstration",
+        max_bars_valid=5,
+        state=PendingSetupState.ACTIVE,
+        triggered_bar_idx=None,
+        triggered_price=None,
+        invalidation_reason=None,
+        created_at=datetime.now()
+    )
+    # Parse setup type
+    setup_type_str = setup.setup_type if isinstance(setup.setup_type, str) else str(setup.setup_type)
+    try:
+        setup_enum = SetupType(setup_type_str.lower())
+    except ValueError:
+        setup_enum = SetupType.NONE
+
+    print(f"Parsed setup type: {setup_enum}")
