@@ -103,7 +103,7 @@ class IntraDayScreenerService:
                 {"left": "close", "operation": "in_range", "right": [8, 80]},
                 {"left": "average_volume_10d_calc", "operation": "greater", "right": 2000000},
                 {"left": "ADR", "operation": "egreater", "right": 0.95},
-                {"left": "EMA50|15", "operation": "less", "right": "close|15"}
+                {"left": "EMA120|5", "operation": "less", "right": "close|5"}
             ],
             "filter2": {
                 "operator": "and",

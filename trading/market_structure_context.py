@@ -52,6 +52,7 @@ from trading.bar_analyzer_enhanced import (
     TwoBarPattern, TwoBarAnalysis
 )
 from trading.config_5min_recommended import BAR_CONFIG_5MIN, SESSION_CONFIG_5MIN
+from trading.order_flow_models import OFSDecision
 
 # Import session context
 from trading.session_context import (
@@ -556,7 +557,7 @@ class TradeDecision:
         else:
             return False, "none", self.blocked_by or "No trade opportunity"
 
-    def should_execute_long(self, trigger_as_now: bool = False) -> Tuple[bool, str]:
+    def should_execute_long(self, trigger_as_now: bool = False, stock_ofs_decision: OFSDecision = None) -> Tuple[bool, str]:
         """
         Check if a LONG trade should be executed.
 
@@ -628,6 +629,9 @@ class TradeDecision:
             if self.adjusted_quality < 75:
                 return False, f"Range {self.range_spent_pct:.0f}% spent (need Q:75+)"
 
+        if self.normalized_ib_range > 1.0 and self.phase_style == PhaseTradeStyle.FADE_EXTREMES and self.adjusted_quality < 80:
+            return False, f"Normalized IB Range {self.normalized_ib_range:.0f} > 1.0 blocks long"
+
         # Entry timing
         if self.entry_timing == "now":
             extras = []
@@ -647,17 +651,26 @@ class TradeDecision:
             return True, f"Long ready - execute{extra_str}"
 
         if self.entry_timing == "wait_trigger":
-            if trigger_as_now and self.risk_reward > 1.4 and self.phase_style != PhaseTradeStyle.FADE_EXTREMES:
-                return True, "Long trigger hit - execute"
             price_str = f" @ {self.trigger_price:.2f}" if self.trigger_price else ""
-            return False, f"Wait for long trigger{price_str}"
+            if trigger_as_now and self.risk_reward > 1.4:
+
+                fade_extremes = self.phase_style == PhaseTradeStyle.FADE_EXTREMES
+                mmr_permits = True
+                if stock_ofs_decision is not None:
+                    stock_mmr = getattr(stock_ofs_decision, "effective_mmr", None)
+                    if stock_mmr is not None and stock_mmr == "DEFENSIVE_CHOP_RISK":
+                        mmr_permits = False
+                if fade_extremes or not mmr_permits:
+                    return False, f"Long trigger hit but not executing due to phase/style{price_str}"
+                else:
+                    return True, "Long trigger hit - execute"
 
         if self.entry_timing == "wait_setup":
             return False, "Structure allows long but no setup yet"
 
         return False, "No long opportunity"
 
-    def should_execute_short(self, trigger_as_now: bool = False) -> Tuple[bool, str]:
+    def should_execute_short(self, trigger_as_now: bool = False, stock_ofs_decision: OFSDecision = None) -> Tuple[bool, str]:
         """
         Check if a SHORT trade should be executed.
 

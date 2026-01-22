@@ -84,7 +84,7 @@ class TriggerTradeDecision:
     risk_reward: float = 0.0
     rr: float = 0.0  # Alias
 
-    def should_execute_long(self, trigger_as_now: bool = False) -> Tuple[bool, str]:
+    def should_execute_long(self, trigger_as_now: bool = False, stock_ofs_decision: OFSDecision = None) -> Tuple[bool, str]:
         """Check if long execution is allowed."""
         if self.direction != "long":
             return False, "Not a long setup"
@@ -92,7 +92,7 @@ class TriggerTradeDecision:
             return False, f"Long quality too low ({self.adjusted_quality:.0f} < 30)"
         return True, "Long ready - triggered setup"
 
-    def should_execute_short(self, trigger_as_now: bool = False) -> Tuple[bool, str]:
+    def should_execute_short(self, trigger_as_now: bool = False, stock_ofs_decision: OFSDecision = None) -> Tuple[bool, str]:
         """Check if short execution is allowed."""
         if self.direction != "short":
             return False, "Not a short setup"
@@ -342,6 +342,7 @@ class SymbolAgent:
             #     await self._save_scan_report(report_bag)
             return report_bag
 
+
         # ========== 5. Get IB data ==========
         # candles_1min = await self.candlestick_service.get_first_hour_bars(self.symbol)
         if self.ib_candle is None:
@@ -528,6 +529,18 @@ class SymbolAgent:
         if self.ib_analysis.bias in (IBBias.STRONG_BEARISH, IBBias.BEARISH) and current_5min_candle.close < self.daily_stats.ema20:# < self.daily_stats.ema39:
             report_bag["outcome"]["action"] = "Hard blocked wait trigger"
             report_bag["outcome"]["skip_reason"] = "IB bias bearish and price below Daily EMA20/39"
+            block_wait_trigger = True
+            if self.ib_candle.close < self.ib_candle.ema39 and self.ib_analysis.bias == IBBias.STRONG_BEARISH:
+                report_bag["outcome"]["action"] = "skipped"
+                report_bag["outcome"]["skip_reason"] = "15min candle close below EMA39"
+                report_bag["msc"]["setup"] = "skipped"
+                report_bag["msc"]["adjusted_signal"] = "none"
+                report_bag["c_trade_gate"]["execute"] = False
+                return report_bag
+
+        if candles_15min[-1].ema39_slope < -0.02:
+            report_bag["outcome"]["action"] = "Hard blocked wait trigger"
+            report_bag["outcome"]["skip_reason"] = "15min EMA39 slope strongly negative"
             block_wait_trigger = True
 
         if len(today_15min_candles) >= 6:

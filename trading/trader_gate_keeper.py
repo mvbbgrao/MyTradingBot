@@ -745,7 +745,7 @@ class TradeGate:
         result.base_quality = float(getattr(trade_decision, "adjusted_quality", 0) or 0)
 
         # STEP 1: TradeDecision check
-        td_execute, td_reason = trade_decision.should_execute_long(trigger_as_now)
+        td_execute, td_reason = trade_decision.should_execute_long(trigger_as_now, stock_ofs_decision)
         result.trade_decision_passed = bool(td_execute)
         result.trade_decision_reason = str(td_reason)
 
