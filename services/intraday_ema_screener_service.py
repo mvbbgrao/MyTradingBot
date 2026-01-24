@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""
+IntraDay EMA Screener Service
+Scans tickers where 1-minute candle closes above EMA 300.
+Uses PostgreSQL ema_1min_daily for seeding and Alpaca for real-time 1-min bars.
+
+Schedule: Runs at 14, 29, 44, 59 minutes past the hour during market hours.
+"""
+
+import asyncio
+import logging
+import csv
+import os
+import aiohttp
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from datetime import datetime, timedelta, time
+from pathlib import Path
+from typing import List, Dict, Optional, Set
+import pytz
+
+from config.settings import (
+    DATABASE_PATH, API_KEY, API_SECRET, BASE_URL,
+    LOG_LEVEL, TICKERS_FILE
+)
+from alpaca_service import AlpacaService
+
+
+class IntraDayEMAScreenerService:
+    """
+    Service to scan tickers where 1-minute candle closes above EMA 300.
+    
+    Data Sources:
+    - EMA 300 seed: PostgreSQL ema_1min_daily table (at market open)
+    - Real-time bars: Alpaca API (1-minute candles)
+    
+    Outputs:
+    - tickers.txt: Tickers passing the filter (appended)
+    - ema_calculations.csv: All EMA calculations with timestamps
+    """
+    
+    def __init__(self,
+                 input_file_path: str = "data/input_to_screener.txt",
+                 ticker_file_path: str = None,
+                 logger: Optional[logging.Logger] = None):
+        """
+        Initialize the EMA Screener Service.
+        
+        Args:
+            input_file_path: Path to input tickers file
+            ticker_file_path: Path to output tickers file (default from config)
+            logger: Optional logger instance
+        """
+        # File paths
+        self.input_file_path = Path(input_file_path)
+        self.ticker_file_path = Path(ticker_file_path or TICKERS_FILE)
+        self.data_dir = self.ticker_file_path.parent
+        self.backup_dir = self.data_dir / "ticker_backups"
+        self.ema_csv_path = self.data_dir / "ema_calculations.csv"
+        
+        # Create directories if needed
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.backup_dir.mkdir(exist_ok=True)
+        
+        # Logger
+        self.logger = logger or logging.getLogger(__name__)
+        
+        # Timezone
+        self.pst = pytz.timezone('US/Pacific')
+        self.utc = pytz.UTC
+        
+        # Alpaca service
+        self.alpaca_service = AlpacaService(
+            api_key=API_KEY,
+            api_secret=API_SECRET,
+            base_url=BASE_URL
+        )
+        
+        # Database DSN
+        self.pg_dsn = DATABASE_PATH
+        
+        # EMA configuration
+        self.ema_period = 300
+        self.bars_per_scan = 15  # Fetch ~15 bars per scan (covers 15 min interval)
+        
+        # State tracking
+        self.ema_state: Dict[str, Dict] = {}  # {symbol: {ema_300, last_bar_time, close}}
+        self.current_tickers: Set[str] = set()
+        self.last_download_time: Optional[datetime] = None
+        self.download_count = 0
+        self._last_seed_date: Optional[datetime] = None  # Track when we last fetched from DB
+        
+        # Session for HTTP requests
+        self.session: Optional[aiohttp.ClientSession] = None
+        
+        # Service state
+        self.is_running = False
+        self.download_task = None
+    
+    # -----------------------------------------------------------------------
+    # Initialization & Cleanup
+    # -----------------------------------------------------------------------
+    
+    async def initialize(self):
+        """Initialize the service (create HTTP session, load state)."""
+        if not self.session:
+            timeout = aiohttp.ClientTimeout(total=30)
+            self.session = aiohttp.ClientSession(timeout=timeout)
+        
+        # Load EMA state from CSV if exists and is from today
+        self._load_ema_state_from_csv()
+        
+        self.logger.info("IntraDay EMA Screener Service initialized")
+    
+    async def cleanup(self):
+        """Cleanup resources."""
+        if self.session:
+            await self.session.close()
+            self.session = None
+    
+    # -----------------------------------------------------------------------
+    # Database Methods
+    # -----------------------------------------------------------------------
+    
+    def _get_pg_conn(self):
+        """Get a PostgreSQL connection."""
+        return psycopg2.connect(self.pg_dsn)
+    
+    def _fetch_ema_seeds_from_db(self, symbols: List[str]) -> Dict[str, float]:
+        """
+        Fetch EMA 300 seeds from ema_1min_daily table.
+        Gets the most recent session's closing EMA 300 for each symbol.
+        
+        Args:
+            symbols: List of ticker symbols
+            
+        Returns:
+            Dict mapping symbol to EMA 300 value
+        """
+        if not symbols:
+            return {}
+        
+        seeds = {}
+        conn = self._get_pg_conn()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        
+        try:
+            # Get the most recent EMA 300 for each symbol
+            cur.execute("""
+                SELECT DISTINCT ON (symbol) 
+                    symbol, session_date, ema_300, session_close
+                FROM ema_1min_daily
+                WHERE symbol = ANY(%s)
+                  AND ema_300 IS NOT NULL
+                ORDER BY symbol, session_date DESC
+            """, (symbols,))
+            
+            for row in cur.fetchall():
+                seeds[row['symbol']] = {
+                    'ema_300': float(row['ema_300']),
+                    'session_date': row['session_date'],
+                    'session_close': float(row['session_close']) if row['session_close'] else None
+                }
+            
+            self.logger.info(f"Fetched EMA 300 seeds for {len(seeds)}/{len(symbols)} symbols from database")
+            
+        except Exception as e:
+            self.logger.error(f"Error fetching EMA seeds from database: {e}")
+        finally:
+            cur.close()
+            conn.close()
+        
+        return seeds
+    
+    # -----------------------------------------------------------------------
+    # EMA State Management (CSV)
+    # -----------------------------------------------------------------------
+    
+    def _load_ema_state_from_csv(self):
+        """
+        Load EMA state from CSV file.
+        Only loads if the data is from today's trading session.
+        """
+        if not self.ema_csv_path.exists():
+            self.logger.info("No existing EMA calculations CSV found")
+            return
+        
+        try:
+            today = datetime.now(self.pst).date()
+            loaded_count = 0
+            
+            with open(self.ema_csv_path, 'r', newline='') as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    # Parse last_bar_time to check if it's from today
+                    last_bar_time_str = row.get('last_bar_time', '')
+                    if not last_bar_time_str:
+                        continue
+                    
+                    try:
+                        last_bar_time = datetime.fromisoformat(last_bar_time_str.replace('Z', '+00:00'))
+                        last_bar_date = last_bar_time.astimezone(self.pst).date()
+                        
+                        # Only load if from today
+                        if last_bar_date == today:
+                            symbol = row['symbol']
+                            self.ema_state[symbol] = {
+                                'ema_300': float(row['ema_300']),
+                                'close': float(row['close']),
+                                'last_bar_time': last_bar_time
+                            }
+                            loaded_count += 1
+                    except (ValueError, KeyError) as e:
+                        self.logger.debug(f"Skipping row due to parse error: {e}")
+                        continue
+            
+            if loaded_count > 0:
+                self.logger.info(f"Loaded EMA state for {loaded_count} symbols from CSV (today's data)")
+            else:
+                self.logger.info("CSV exists but contains no data from today - will fetch fresh seeds")
+                self.ema_state.clear()
+                
+        except Exception as e:
+            self.logger.error(f"Error loading EMA state from CSV: {e}")
+            self.ema_state.clear()
+    
+    def _save_ema_state_to_csv(self):
+        """Save current EMA state to CSV file."""
+        if not self.ema_state:
+            return
+        
+        try:
+            scan_time = datetime.now(self.pst).isoformat()
+            
+            with open(self.ema_csv_path, 'w', newline='') as f:
+                fieldnames = ['scan_time', 'symbol', 'close', 'ema_300', 'last_bar_time', 'passes_filter']
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                
+                for symbol, state in self.ema_state.items():
+                    passes = state['close'] > state['ema_300'] if state.get('close') and state.get('ema_300') else False
+                    writer.writerow({
+                        'scan_time': scan_time,
+                        'symbol': symbol,
+                        'close': round(state.get('close', 0), 4),
+                        'ema_300': round(state.get('ema_300', 0), 4),
+                        'last_bar_time': state.get('last_bar_time', '').isoformat() if state.get('last_bar_time') else '',
+                        'passes_filter': passes
+                    })
+            
+            self.logger.debug(f"Saved EMA state for {len(self.ema_state)} symbols to CSV")
+            
+        except Exception as e:
+            self.logger.error(f"Error saving EMA state to CSV: {e}")
+    
+    # -----------------------------------------------------------------------
+    # Input File Reading
+    # -----------------------------------------------------------------------
+    
+    def _read_input_tickers(self) -> List[str]:
+        """
+        Read tickers from input file.
+        
+        Returns:
+            List of ticker symbols
+        """
+        if not self.input_file_path.exists():
+            self.logger.error(f"Input file not found: {self.input_file_path}")
+            return []
+        
+        tickers = []
+        try:
+            with open(self.input_file_path, 'r') as f:
+                for line in f:
+                    ticker = line.strip().upper()
+                    if ticker and not ticker.startswith('#'):
+                        tickers.append(ticker)
+            
+            self.logger.info(f"Read {len(tickers)} tickers from input file")
+            
+        except Exception as e:
+            self.logger.error(f"Error reading input file: {e}")
+        
+        return tickers
+    
+    # -----------------------------------------------------------------------
+    # EMA Calculation
+    # -----------------------------------------------------------------------
+    
+    def _calculate_ema(self, close: float, prev_ema: float, period: int = 300) -> float:
+        """
+        Calculate EMA for a single bar.
+        
+        EMA = close * alpha + prev_ema * (1 - alpha)
+        where alpha = 2 / (period + 1)
+        
+        Args:
+            close: Current bar's close price
+            prev_ema: Previous EMA value
+            period: EMA period (default 300)
+            
+        Returns:
+            New EMA value
+        """
+        alpha = 2.0 / (period + 1)
+        return close * alpha + prev_ema * (1 - alpha)
+    
+    def _calculate_ema_from_bars(self, bars: List[Dict], seed_ema: float) -> tuple:
+        """
+        Calculate running EMA from a list of bars.
+        
+        Args:
+            bars: List of bar dicts with 'c' (close) and 't' (timestamp)
+            seed_ema: Starting EMA value
+            
+        Returns:
+            Tuple of (final_ema, final_close, last_bar_time)
+        """
+        if not bars:
+            return seed_ema, None, None
+        
+        current_ema = seed_ema
+        last_close = None
+        last_bar_time = None
+        
+        # Sort bars by timestamp ascending
+        sorted_bars = sorted(bars, key=lambda x: x.get('t', ''))
+        
+        for bar in sorted_bars:
+            close = float(bar.get('c', 0))
+            if close > 0:
+                current_ema = self._calculate_ema(close, current_ema, self.ema_period)
+                last_close = close
+                
+                # Parse timestamp
+                ts = bar.get('t', '')
+                if ts:
+                    try:
+                        last_bar_time = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+                    except ValueError:
+                        pass
+        
+        return round(current_ema, 4), last_close, last_bar_time
+    
+    # -----------------------------------------------------------------------
+    # Alpaca Data Fetching
+    # -----------------------------------------------------------------------
+    
+    async def _fetch_recent_bars(self, symbol: str, start_time: datetime) -> Optional[List[Dict]]:
+        """
+        Fetch recent 1-minute bars from Alpaca.
+        
+        Args:
+            symbol: Ticker symbol
+            start_time: Start time for bars
+            
+        Returns:
+            List of bars or None if failed
+        """
+        try:
+            bars = await self.alpaca_service.fetch_bars(
+                session=self.session,
+                symbol=symbol,
+                start_time=start_time,
+                timeframe="1Min",
+                limit=self.bars_per_scan
+            )
+            return bars
+        except Exception as e:
+            self.logger.error(f"Error fetching bars for {symbol}: {e}")
+            return None
+    
+    # -----------------------------------------------------------------------
+    # Main Screening Logic
+    # -----------------------------------------------------------------------
+    
+    async def _process_symbol(self, symbol: str, db_seeds: Dict[str, Dict]) -> Optional[Dict]:
+        """
+        Process a single symbol: fetch bars, calculate EMA, check filter.
+        
+        Args:
+            symbol: Ticker symbol
+            db_seeds: Dict of EMA seeds from database
+            
+        Returns:
+            Result dict or None if failed
+        """
+        try:
+            # Determine seed EMA and start time
+            if symbol in self.ema_state and self.ema_state[symbol].get('ema_300'):
+                # Use state from previous scan (today)
+                seed_ema = self.ema_state[symbol]['ema_300']
+                last_bar_time = self.ema_state[symbol].get('last_bar_time')
+                
+                if last_bar_time:
+                    # Fetch bars since last processed bar
+                    start_time = last_bar_time + timedelta(seconds=1)
+                else:
+                    # Fallback: fetch last 15 minutes
+                    start_time = datetime.now(self.pst) - timedelta(minutes=15)
+                    
+            elif symbol in db_seeds:
+                # Use seed from database (start of day)
+                seed_ema = db_seeds[symbol]['ema_300']
+                # At market open, start from 6:30 AM PST
+                today = datetime.now(self.pst).date()
+                start_time = self.pst.localize(datetime.combine(today, time(6, 30)))
+                
+            else:
+                # No seed available - skip this symbol
+                self.logger.debug(f"{symbol}: No EMA seed available, skipping")
+                return None
+            
+            # Fetch recent bars
+            bars = await self._fetch_recent_bars(symbol, start_time)
+            
+            if not bars:
+                # No new bars - keep existing state
+                if symbol in self.ema_state:
+                    state = self.ema_state[symbol]
+                    passes = state.get('close', 0) > state.get('ema_300', 0)
+                    return {
+                        'symbol': symbol,
+                        'close': state.get('close'),
+                        'ema_300': state.get('ema_300'),
+                        'passes_filter': passes,
+                        'bars_processed': 0
+                    }
+                return None
+            
+            # Calculate EMA from new bars
+            final_ema, final_close, last_bar_time = self._calculate_ema_from_bars(bars, seed_ema)
+            
+            if final_close is None:
+                self.logger.debug(f"{symbol}: No valid close prices in bars")
+                return None
+            
+            # Update state
+            self.ema_state[symbol] = {
+                'ema_300': final_ema,
+                'close': final_close,
+                'last_bar_time': last_bar_time
+            }
+            
+            # Check filter
+            passes_filter = final_close > final_ema
+            
+            return {
+                'symbol': symbol,
+                'close': final_close,
+                'ema_300': final_ema,
+                'passes_filter': passes_filter,
+                'bars_processed': len(bars)
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Error processing {symbol}: {e}")
+            return None
+    
+    async def scan_tickers(self) -> List[Dict]:
+        """
+        Main scan method: process all tickers from input file.
+        
+        Returns:
+            List of result dicts for all processed tickers
+        """
+        # Read input tickers
+        tickers = self._read_input_tickers()
+        if not tickers:
+            self.logger.warning("No tickers to scan")
+            return []
+        
+        # Check if we need fresh seeds from database (start of day)
+        today = datetime.now(self.pst).date()
+        need_db_seeds = (
+            self._last_seed_date != today or
+            not self.ema_state or
+            self._is_market_open_window()
+        )
+        
+        # Fetch seeds from database if needed
+        db_seeds = {}
+        if need_db_seeds:
+            # Find tickers that need seeds
+            tickers_needing_seeds = [t for t in tickers if t not in self.ema_state]
+            if tickers_needing_seeds:
+                db_seeds = self._fetch_ema_seeds_from_db(tickers_needing_seeds)
+                self._last_seed_date = today
+        
+        # Process each ticker
+        results = []
+        passing_tickers = []
+        
+        for symbol in tickers:
+            result = await self._process_symbol(symbol, db_seeds)
+            if result:
+                results.append(result)
+                if result['passes_filter']:
+                    passing_tickers.append(symbol)
+        
+        # Save EMA state to CSV
+        self._save_ema_state_to_csv()
+        
+        # Log summary
+        self.logger.info(
+            f"📊 Scan complete: {len(results)}/{len(tickers)} processed, "
+            f"{len(passing_tickers)} passing filter (close > EMA300)"
+        )
+        
+        return results
+    
+    def _is_market_open_window(self) -> bool:
+        """Check if we're in the first 5 minutes after market open."""
+        now = datetime.now(self.pst)
+        market_open = now.replace(hour=6, minute=30, second=0, microsecond=0)
+        return market_open <= now <= market_open + timedelta(minutes=5)
+    
+    # -----------------------------------------------------------------------
+    # Output Methods
+    # -----------------------------------------------------------------------
+    
+    async def _save_passing_tickers(self, tickers: List[str]):
+        """
+        Append passing tickers to output file.
+        
+        Args:
+            tickers: List of ticker symbols that passed the filter
+        """
+        if not tickers:
+            return
+        
+        try:
+            # Create backup if file exists
+            if self.ticker_file_path.exists():
+                await self._create_backup()
+            
+            # Append tickers
+            with open(self.ticker_file_path, 'a') as f:
+                for ticker in tickers:
+                    f.write(f"{ticker}\n")
+            
+            self.logger.info(f"✅ Appended {len(tickers)} tickers to {self.ticker_file_path}")
+            
+            # Update current tickers set
+            self.current_tickers.update(tickers)
+            
+        except Exception as e:
+            self.logger.error(f"Failed to save tickers: {e}")
+    
+    async def _create_backup(self):
+        """Create backup of current tickers file."""
+        try:
+            if not self.ticker_file_path.exists():
+                return
+            
+            timestamp = datetime.now(self.pst).strftime('%Y%m%d_%H%M%S')
+            backup_file = self.backup_dir / f"tickers_{timestamp}.txt"
+            
+            import shutil
+            shutil.copy2(self.ticker_file_path, backup_file)
+            
+            self.logger.debug(f"Created backup: {backup_file}")
+            
+            # Cleanup old backups
+            await self._cleanup_old_backups()
+            
+        except Exception as e:
+            self.logger.error(f"Failed to create backup: {e}")
+    
+    async def _cleanup_old_backups(self, keep_count: int = 26):
+        """Remove old backup files."""
+        try:
+            backup_files = sorted(
+                self.backup_dir.glob("tickers_*.txt"),
+                key=lambda x: x.stat().st_mtime,
+                reverse=True
+            )
+            
+            if len(backup_files) > keep_count:
+                for old_file in backup_files[keep_count:]:
+                    old_file.unlink()
+                    self.logger.debug(f"Removed old backup: {old_file}")
+                    
+        except Exception as e:
+            self.logger.error(f"Failed to cleanup backups: {e}")
+    
+    # -----------------------------------------------------------------------
+    # Main Download & Update
+    # -----------------------------------------------------------------------
+    
+    async def download_and_update(self):
+        """
+        Main method to scan tickers and update output file.
+        """
+        try:
+            self.logger.info(f"🔄 Starting EMA scan #{self.download_count + 1}")
+            
+            # Run scan
+            results = await self.scan_tickers()
+            
+            if results:
+                # Get passing tickers
+                passing_tickers = [r['symbol'] for r in results if r['passes_filter']]
+                
+                # Save passing tickers
+                await self._save_passing_tickers(passing_tickers)
+                
+                # Update tracking
+                self.last_download_time = datetime.now(self.pst)
+                self.download_count += 1
+                
+                # Log summary
+                avg_ema = sum(r['ema_300'] for r in results) / len(results) if results else 0
+                passing_pct = (len(passing_tickers) / len(results) * 100) if results else 0
+                
+                self.logger.info(
+                    f"✅ Scan complete at {self.last_download_time.strftime('%H:%M:%S')} - "
+                    f"{len(passing_tickers)}/{len(results)} passing ({passing_pct:.1f}%)"
+                )
+                
+                return True
+            else:
+                self.logger.warning("No results from scan")
+                return False
+                
+        except Exception as e:
+            self.logger.error(f"Failed to scan and update: {e}")
+            return False
+    
+    # -----------------------------------------------------------------------
+    # Scheduling
+    # -----------------------------------------------------------------------
+    
+    def get_next_download_time(self) -> datetime:
+        """
+        Calculate the next download time (14, 29, 44, 59 minutes past the hour).
+        
+        Returns:
+            Next download time in PST
+        """
+        now = datetime.now(self.pst)
+        
+        download_minutes = [14, 29, 44, 59]
+        
+        current_minute = now.minute
+        next_minute = None
+        next_hour = now.hour
+        
+        for minute in download_minutes:
+            if current_minute < minute:
+                next_minute = minute
+                break
+        
+        if next_minute is None:
+            next_minute = download_minutes[0]
+            next_hour = now.hour + 1
+        
+        next_time = now.replace(
+            hour=next_hour % 24,
+            minute=next_minute,
+            second=0,
+            microsecond=0
+        )
+        
+        if next_time <= now:
+            next_time += timedelta(hours=1)
+        
+        if not self._is_market_hours(next_time):
+            next_time = self._get_next_market_open()
+            for minute in download_minutes:
+                if next_time.minute < minute:
+                    next_time = next_time.replace(minute=minute)
+                    break
+        
+        return next_time
+    
+    def _is_market_hours(self, dt: datetime = None) -> bool:
+        """Check if given time is during market hours (6:30 AM - 1:00 PM PST)."""
+        if dt is None:
+            dt = datetime.now(self.pst)
+        else:
+            if dt.tzinfo is None:
+                dt = self.pst.localize(dt)
+            else:
+                dt = dt.astimezone(self.pst)
+        
+        if dt.weekday() > 4:
+            return False
+        
+        market_open = time(6, 30)
+        market_close = time(13, 0)
+        
+        return market_open <= dt.time() <= market_close
+    
+    def _get_next_market_open(self) -> datetime:
+        """Get the next market open time."""
+        now = datetime.now(self.pst)
+        
+        next_open = now.replace(hour=6, minute=30, second=0, microsecond=0)
+        next_open += timedelta(days=1)
+        
+        while next_open.weekday() > 4:
+            next_open += timedelta(days=1)
+        
+        if now.weekday() <= 4 and now.time() < time(6, 30):
+            next_open = now.replace(hour=6, minute=30, second=0, microsecond=0)
+        
+        return next_open
+    
+    # -----------------------------------------------------------------------
+    # Service Lifecycle
+    # -----------------------------------------------------------------------
+    
+    async def start(self):
+        """Start the screener service."""
+        if self.is_running:
+            self.logger.warning("Screener service already running")
+            return
+        
+        self.logger.info("Starting IntraDay EMA Screener Service")
+        
+        if not self.session:
+            await self.initialize()
+        
+        self.is_running = True
+        
+        self.download_task = asyncio.create_task(self._download_loop())
+        
+        self.logger.info("✅ IntraDay EMA Screener Service started")
+    
+    async def stop(self):
+        """Stop the screener service."""
+        if not self.is_running:
+            return
+        
+        self.logger.info("Stopping IntraDay EMA Screener Service")
+        
+        self.is_running = False
+        
+        if self.download_task and not self.download_task.done():
+            self.download_task.cancel()
+            try:
+                await self.download_task
+            except asyncio.CancelledError:
+                pass
+        
+        await self.cleanup()
+        
+        self.logger.info("✅ IntraDay EMA Screener Service stopped")
+    
+    async def _download_loop(self):
+        """Main download loop."""
+        self.logger.info("Download loop started")
+        
+        while self.is_running:
+            try:
+                next_download = self.get_next_download_time()
+                wait_seconds = (next_download - datetime.now(self.pst)).total_seconds()
+                
+                if wait_seconds > 0:
+                    self.logger.info(
+                        f"Next EMA scan at {next_download.strftime('%H:%M:%S PST')} "
+                        f"(in {wait_seconds/60:.1f} minutes)"
+                    )
+                    
+                    while wait_seconds > 0 and self.is_running:
+                        await asyncio.sleep(min(60, wait_seconds))
+                        wait_seconds -= 60
+                
+                if self.is_running and self._is_market_hours():
+                    await self.download_and_update()
+                
+            except asyncio.CancelledError:
+                self.logger.info("Download loop cancelled")
+                break
+            except Exception as e:
+                self.logger.error(f"Error in download loop: {e}")
+                await asyncio.sleep(60)
+    
+    # -----------------------------------------------------------------------
+    # Status
+    # -----------------------------------------------------------------------
+    
+    def get_status(self) -> Dict:
+        """Get service status."""
+        return {
+            'running': self.is_running,
+            'download_count': self.download_count,
+            'last_download': self.last_download_time.isoformat() if self.last_download_time else None,
+            'next_download': self.get_next_download_time().isoformat() if self.is_running else None,
+            'current_tickers': len(self.current_tickers),
+            'ema_state_count': len(self.ema_state),
+            'market_hours': self._is_market_hours()
+        }
+
+
+# -----------------------------------------------------------------------
+# Standalone execution
+# -----------------------------------------------------------------------
+
+async def main():
+    """Main entry point for standalone execution."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(message)s"
+    )
+    
+    screener = IntraDayEMAScreenerService()
+    
+    try:
+        await screener.start()
+        
+        # Run until interrupted
+        while screener.is_running:
+            await asyncio.sleep(1)
+            
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+    finally:
+        await screener.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
