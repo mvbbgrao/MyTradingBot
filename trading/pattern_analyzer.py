@@ -322,20 +322,22 @@ class PatternAnalyzer:
 
     def _is_at_support(self, candles: List[Candle]) -> bool:
         """Check if current price is at support level."""
-        if len(candles) < 8:
+        candles_needed = 6 if candles[-1].timeframe == 15 else 8
+        if len(candles) < candles_needed:
             return False
         last = candles[-1]
-        recent_lows = [c.low for c in candles[-8:-1]]
+        recent_lows = [c.low for c in candles[-candles_needed:-1]]
         support = min(recent_lows)
         atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
         return bool(atr) and abs(last.low - support) < atr * 0.5
 
     def _is_at_resistance(self, candles: List[Candle]) -> bool:
         """Check if current price is at resistance level."""
-        if len(candles) < 8:
+        candles_needed = 6 if candles[-1].timeframe == 15 else 8
+        if len(candles) < candles_needed:
             return False
         last = candles[-1]
-        recent_highs = [c.high for c in candles[-8:-1]]
+        recent_highs = [c.high for c in candles[-candles_needed:-1]]
         resistance = max(recent_highs)
         atr = getattr(last, 'atr', None) or self._calculate_simple_atr(candles)
         return bool(atr) and abs(last.high - resistance) < atr * 0.5

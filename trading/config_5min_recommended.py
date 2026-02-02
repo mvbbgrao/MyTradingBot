@@ -28,8 +28,8 @@ BAR_CONFIG_5MIN = BarAnalyzerConfig(
 
     # Trend lookback - INCREASED (was 10 bars = 150 min on 15-min)
     # Now: 25 bars × 5 min = 125 min (similar time window)
-    trend_lookback=25,
-    min_trend_bars=5,  # was 3 → now 5 (25 min vs 45 min)
+    trend_lookback=12, # was 10 → now 12 (60 min)
+    min_trend_bars=4,  # was 3 → now 4 (20 min vs 15 min)
 
     # Extension - ADJUSTED
     extension_threshold=2.0,  # UNCHANGED (ATR-based)

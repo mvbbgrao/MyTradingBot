@@ -8,7 +8,7 @@
   "max_position_size": 1000,
   "min_position_size": 180,
   "position_upper_bound": 1300,
-  "position_lower_bound": 200,
+  "position_lower_bound": 100,
   "risk_amount": 135,
   "risk_amount_multiplier": 1.0,
   "max_risk_amount": 175,
@@ -17,5 +17,5 @@
   "use_spy_correlation": true,
   "use_spy_filter": false,
   "use_sr_levels": false,
-  "do_intra_scan": true
+  "do_intra_scan": false
 }

@@ -18,18 +18,18 @@ from time import time as time_func, sleep
 import threading
 from datetime import datetime, timedelta, time
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Dict, Any
 import pytz
-from concurrent.futures import ThreadPoolExecutor
 
 from services.alpaca_service import AlpacaService
 from services.trade_monitor import TradeMonitor
 from services.scanner_service import ScannerService
 from services.order_execution_service import OrderExecutionService
 from services.candlestick_bars_service import CandleStickBarService
-from data.models import TradeSide, ExitReason
+from data.models import TradeSide
 from data.position_respository import TradePositionRepository
-
+from services.intraday_ema_screener_service import IntraDayEMAScreenerService
+from services.intraday_screener_input_generator_service import IntraDayScreenerInputGeneratorService
 from config.settings import (
     DATABASE_PATH, API_KEY, API_SECRET, BASE_URL,
     LOG_LEVEL, TRADERPOST_URL, TICKERS_FILE, LAST_TRADING_DAY
@@ -66,7 +66,8 @@ class TradingConsoleApplication:
         self.monitor_task = None
         self.scanner_task = None
         self.status_task = None
-
+        self.ema_screener_task = None
+        self.input_generator_task = None
         # Initialize services
         self._initialize_services()
 
@@ -146,7 +147,17 @@ class TradingConsoleApplication:
                 candlestick_service=self.candlestick_service,
                 order_execution_service=self.order_execution_service
             )
-
+            self.input_generator = IntraDayScreenerInputGeneratorService(
+                ticker_file_path="data/input_to_screener.txt",
+                master_list_path="c:/source/datacollector/ticker_list.txt",
+                logger=self.logger
+            )
+            self.ema_screener = IntraDayEMAScreenerService(
+                input_file_path="data/input_to_screener.txt",
+                ticker_file_path=TICKERS_FILE,
+                max_concurrent=20,
+                logger=self.logger
+            )
             self.logger.info("All trading services initialized successfully")
 
         except Exception as e:
@@ -221,6 +232,44 @@ class TradingConsoleApplication:
             self.logger.error(f"Async operation timed out after {timeout}s")
             raise
 
+    async def _ema_screener_loop(self):
+        """Background EMA screener loop with dynamic schedule."""
+        self.logger.info("EMA Screener loop started")
+
+        # Log schedule info
+        schedule_info = self.ema_screener.get_schedule_info()
+        self.logger.info(f"📅 EMA Screener schedule: {schedule_info['total_scans']} scans/day")
+        self.logger.info(f"   Phase 1 (5-min): {schedule_info['phase1_count']} scans from 6:44-7:59")
+        self.logger.info(f"   Phase 2 (15-min): {schedule_info['phase2_count']} scans from 8:14-12:59")
+
+        while not self.shutdown_event.is_set():
+            try:
+                # Get next scheduled time
+                next_scan = self.ema_screener.get_next_download_time()
+                pst = pytz.timezone('US/Pacific')
+                now = datetime.now(pst)
+
+                sleep_seconds = (next_scan - now).total_seconds()
+
+                if sleep_seconds > 0:
+                    self.logger.info(f"📡 Next EMA scan at {next_scan.strftime('%H:%M:%S')} "
+                                     f"(in {sleep_seconds:.0f}s)")
+
+                    # Wait with periodic shutdown checks
+                    while sleep_seconds > 0 and not self.shutdown_event.is_set():
+                        await asyncio.sleep(min(30, sleep_seconds))
+                        sleep_seconds -= 30
+
+                # Run scan if not shutting down and in market hours
+                if not self.shutdown_event.is_set() and self.ema_screener.is_market_hours():
+                    await self.ema_screener.download_and_update()
+
+            except asyncio.CancelledError:
+                self.logger.info("EMA Screener loop cancelled")
+                break
+            except Exception as e:
+                self.logger.error(f"Error in EMA screener loop: {e}")
+                await asyncio.sleep(60)
     async def start_background_services(self):
         """Start all background services."""
         try:
@@ -240,6 +289,22 @@ class TradingConsoleApplication:
             # Start periodic status reporting
             self.status_task = asyncio.create_task(self._status_reporter_loop())
             self.logger.info("✓ Status reporter started")
+
+            # Initialize Input Generator
+            await self.input_generator.initialize()
+            self.logger.info("✓ Input Generator initialized")
+
+            # Start Input Generator task
+            self.input_generator_task = asyncio.create_task(self._input_generator_loop())
+            self.logger.info("✓ Input Generator service started (runs at 6:35 AM)")
+
+            # Initialize EMA screener
+            await self.ema_screener.initialize()
+            self.logger.info("✓ EMA Screener initialized")
+
+            # Start EMA screener task
+            self.ema_screener_task = asyncio.create_task(self._ema_screener_loop())
+            self.logger.info("✓ EMA Screener service started")
 
             self.logger.info("All background services started successfully")
 
@@ -274,11 +339,60 @@ class TradingConsoleApplication:
             await self.trade_monitor.stop_monitoring()
             self.logger.info("✓ Trade monitor stopped")
 
+            # Stop EMA screener
+            if self.ema_screener_task and not self.ema_screener_task.done():
+                self.ema_screener_task.cancel()
+                try:
+                    await self.ema_screener_task
+                except asyncio.CancelledError:
+                    pass
+            await self.ema_screener.cleanup()
+            self.logger.info("✓ EMA Screener stopped")
+
+            # Stop Input Generator
+            if self.input_generator_task and not self.input_generator_task.done():
+                self.input_generator_task.cancel()
+                try:
+                    await self.input_generator_task
+                except asyncio.CancelledError:
+                    pass
+            await self.input_generator.cleanup()
+            self.logger.info("✓ Input Generator stopped")
+
             self.logger.info("All background services stopped successfully")
 
         except Exception as e:
             self.logger.error(f"Error stopping background services: {e}")
 
+    async def _input_generator_loop(self):
+        """Background input generator loop - runs at 6:35 AM PST."""
+        self.logger.info("Input Generator loop started (scheduled for 6:35 AM PST)")
+
+        while not self.shutdown_event.is_set():
+            try:
+                next_run = self.input_generator.get_next_download_time()
+                pst = pytz.timezone('US/Pacific')
+                now = datetime.now(pst)
+
+                sleep_seconds = (next_run - now).total_seconds()
+
+                if sleep_seconds > 0:
+                    self.logger.info(f"📅 Next input generation at {next_run.strftime('%H:%M:%S')} "
+                                     f"(in {sleep_seconds / 3600:.1f} hours)")
+
+                    while sleep_seconds > 0 and not self.shutdown_event.is_set():
+                        await asyncio.sleep(min(60, sleep_seconds))
+                        sleep_seconds -= 60
+
+                if not self.shutdown_event.is_set() and self.input_generator._should_run_today():
+                    await self.input_generator.download_and_update()
+
+            except asyncio.CancelledError:
+                self.logger.info("Input Generator loop cancelled")
+                break
+            except Exception as e:
+                self.logger.error(f"Error in input generator loop: {e}")
+                await asyncio.sleep(60)
     async def wait_for_next_scan(self):
         """Wait until the next exact scan time"""
         next_scan_time = self._get_next_scan_time()
@@ -553,6 +667,11 @@ class TradingConsoleApplication:
                         'active': self.scanner_task is not None and not self.scanner_task.done(),
                         'market_hours': self._should_run_scan(),
                         'next_scan': self._get_next_scan_time().isoformat()
+                    },
+                    'ema_screener': {
+                        'active': self.ema_screener_task is not None and not self.ema_screener_task.done(),
+                        'status': self.ema_screener.get_status() if hasattr(self, 'ema_screener') else {},
+                        'schedule': self.ema_screener.get_schedule_info() if hasattr(self, 'ema_screener') else {}
                     }
                 },
                 'timestamp': datetime.now().isoformat()

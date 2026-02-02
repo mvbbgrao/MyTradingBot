@@ -1699,21 +1699,23 @@ class BarAnalyzer:
 
                     if is_mean_reversion_setup:
                         if in_middle or not mean_rev_aligned:
-                            # Not at edge = no valid reversal setup
-                            signal = EntrySignal.NO_TRADE
+                            if signal == EntrySignal.ENTER_LONG:
+                                signal = EntrySignal.WAIT_LONG
+                                trigger_price = range_high
+                                reason = f"In consolidation - wait for low edge {trigger_price:.2f}"
+                            else:
+                                signal = EntrySignal.WAIT_SHORT
+                                trigger_price = range_low
+                                reason = f"In consolidation - wait for high edge {trigger_price:.2f}"
                             entry_now = False
-                            trigger_price = None
-                            stop_price = None
-                            setup = SetupType.NONE
-                            setup_quality = 0
-                            reason = f"In consolidation middle - no reversal setup (edges: {range_low:.2f}-{range_high:.2f})"
+                            setup_quality = max(0, round(setup_quality * 0.90))
                         else:
                             allowed_edge_fade = True
                             if opposing_bias:
-                                setup_quality = max(0, setup_quality - 10)
+                                setup_quality = max(0, round(setup_quality * 0.90))
                                 reason = f"Edge fade allowed (bias={consolidation.breakout_direction_bias})"
                             else:
-                                setup_quality = max(0, setup_quality - 5)
+                                setup_quality = max(0, round(setup_quality * 0.95))
 
                     if not allowed_edge_fade and entry_now and signal in [EntrySignal.ENTER_LONG,
                                                                           EntrySignal.ENTER_SHORT]:
@@ -1732,7 +1734,7 @@ class BarAnalyzer:
                                     trigger_price = consolidation.downside_trigger
                                     reason = f"In consolidation (neutral bias, no confirm) - wait for {trigger_price:.2f}"
                                 entry_now = False
-                                setup_quality = max(0, setup_quality - 20)
+                                setup_quality = max(0, round(setup_quality * 0.80))
 
                         elif opposing_bias:
                             signal = EntrySignal.NO_TRADE
@@ -1753,7 +1755,7 @@ class BarAnalyzer:
                                 trigger_price = consolidation.downside_trigger
                                 reason = f"In consolidation (low volume) - wait for {trigger_price:.2f}"
                             entry_now = False
-                            setup_quality = max(0, setup_quality - 15)
+                            setup_quality = max(0, round(setup_quality * 0.85))
 
         # 13. SUPPRESS signals when exhausted (avoid chasing)
         if entry_now and exhaustion_analysis and exhaustion_analysis.is_exhausted:
@@ -3558,7 +3560,7 @@ class BarAnalyzer:
 
         # Pullback long
         if trend in [TrendState.PULLBACK_IN_UP, TrendState.UP]:
-            if bar_type in [BarType.HAMMER, BarType.DOJI, BarType.INSIDE_BAR, BarType.BULL]:
+            if bar_type in [BarType.HAMMER, BarType.INSIDE_BAR, BarType.BULL]:
                 if at_support or at_vwap:
                     quality += self.config.at_level_bonus
                     q = quality + 20 + vol_bonus - long_location_penalty + long_breakout_bonus
@@ -3568,7 +3570,7 @@ class BarAnalyzer:
 
         # Pullback short
         if trend in [TrendState.PULLBACK_IN_DOWN, TrendState.DOWN]:
-            if bar_type in [BarType.SHOOTING_STAR, BarType.DOJI, BarType.INSIDE_BAR, BarType.BEAR]:
+            if bar_type in [BarType.SHOOTING_STAR, BarType.INSIDE_BAR, BarType.BEAR]:
                 if at_resistance:
                     quality += self.config.at_level_bonus
                     q = quality + 20 + vol_bonus - short_location_penalty + short_breakout_bonus

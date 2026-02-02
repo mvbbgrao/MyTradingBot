@@ -210,7 +210,7 @@ class TradeGate:
     MIN_RISK_REWARD_HIGH_QUALITY = 0.8
 
     # OFS Configuration - Score-based thresholds
-    OFS_MIN_ENTRY_QUALITY = 40
+    OFS_MIN_ENTRY_QUALITY = 30
     OFS_MIN_DIRECTIONAL_SCORE = 25
     OFS_MIN_NET_SCORE = 4
     OFS_MIN_CONFIDENCE = 50
@@ -415,7 +415,7 @@ class TradeGate:
 
                 if etf_long_weak:
                     if stock_long_strong:
-                        mult *= 0.90
+                        mult *= 0.92
                         reasons.append(f"weak ETF long ({ofs_score.long_score:.0f}) but stock OK ({stock_long_score:.0f})")
                     else:
                         if stock_long_score < 35 and low_conf_for_hard:

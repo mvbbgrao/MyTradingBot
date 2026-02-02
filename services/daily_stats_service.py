@@ -135,6 +135,8 @@ class DailyStats:
 
     @property
     def ema39_relation(self) -> EMA39Relation:
+        if self.ema39_of_15min is None:
+            return EMA39Relation.BOTH_ABOVE
         if self.ema39_of_15min <= 0:
             # default neutral-ish; caller can override if needed
             return EMA39Relation.BOTH_ABOVE

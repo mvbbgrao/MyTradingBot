@@ -29,14 +29,14 @@ from config.settings import (LAST_TRADING_DAY, TRADE_CONFIG_FILE, TRADERPOST_URL
 from data.models import TradeSide, TradePosition, MarketRegimeState
 from trading.bar_analyzer_enhanced import VolumeConfirmation, SetupType
 from trading.candle_enricher import CandleEnricher
-from trading.cum_delta_tracker import CDTracker, CDGateResult, CDState, VolumeSupport
+from trading.cum_delta_tracker import CDTracker, CDGateResult, CDState, VolumeSupport, CDMomentum
 from trading.global_bias_filter import GlobalBiasFilter
 from trading.hybrid_adaptive_analyzer import HybridAnalysisResult, HybridAdaptiveAnalyzer, HybridConfig, \
-    HybridAnalysisInput
+    HybridAnalysisInput, SessionPhase
 from trading.ib_analyzer import IBAnalyzer, IBAnalysis, IBBias
 from trading.market_cycle_regime import IntradayRegimeEngine, MarketCycleRegime
 from trading.market_structure_context import TradeDecision
-from trading.order_flow_models import TradeabilityConfig, OFSDecision
+from trading.order_flow_models import TradeabilityConfig, OFSDecision, TradeAction
 from trading.profile_width import analyze_profile_width, ProfileWidth
 from trading.trader_gate_keeper import TradeGate
 from trading.pending_setup_tracker import PendingSetupTracker, TriggerResult, PendingSetup, PendingSetupState
@@ -106,6 +106,7 @@ class SymbolAgent:
 
     def __init__(self, symbol: str, session_date: date, order_execution_service: OrderExecutionService = None,
                  candlestick_service: CandleStickBarService = None, position_repository:TradePositionRepository = None):
+        self.daily_trend = None
         self.trade_config = None
         self.symbol = symbol
         self.etf = None
@@ -319,12 +320,24 @@ class SymbolAgent:
             for candle in today_5min_candles[:-1]:  # Exclude last
                 self.cd_tracker.update(candle)
             self.cd_tracker.initialized = True
+        cd_state_5min = self.cd_tracker.get_state()
+        if cd_state_5min.bar_count != self.bar_idx_5min -1:
+            self.cd_tracker.reset()
+            for candle in today_5min_candles[:-1]:  # Exclude last
+                self.cd_tracker.update(candle)
+            self.cd_tracker.initialized = True
         self.cd_tracker.update(current_5min_candle)  # Always update current
 
         report_bag["cd_state"]["5min"] = self._serialize_cd_state(self.cd_tracker.get_state())
 
         if is_15min_boundary:
             if not self.cd_tracker_15min.initialized:
+                for candle in today_15min_candles[:-1]:  # Exclude last
+                    self.cd_tracker_15min.update(candle)
+                self.cd_tracker_15min.initialized = True
+            cd_state_15min = self.cd_tracker_15min.get_state()
+            if cd_state_15min.bar_count != self.bar_idx_15min - 1:
+                self.cd_tracker_15min.reset()
                 for candle in today_15min_candles[:-1]:  # Exclude last
                     self.cd_tracker_15min.update(candle)
                 self.cd_tracker_15min.initialized = True
@@ -341,8 +354,8 @@ class SymbolAgent:
             # if self.record_scan:
             #     await self._save_scan_report(report_bag)
             return report_bag
-
-
+        if self.daily_trend is None:
+            self.daily_trend = self.analyze_daily_trend(self.prev_daily_stats)
         # ========== 5. Get IB data ==========
         # candles_1min = await self.candlestick_service.get_first_hour_bars(self.symbol)
         if self.ib_candle is None:
@@ -408,16 +421,17 @@ class SymbolAgent:
         )
         stk_ofa_decision: OFSDecision = stk_ofs_result.decision
         stk_ofs_score = stk_ofs_result.score
-
+        etf_ofs_override = stk_ofa_decision.effective_mmr == "MOMENTUM_UP" and stk_ofa_decision.intraday_mmr == "MOMENTUM_UP" and stk_ofa_decision.flow_energy > 30
         report_bag["b_ofs"]["stock"]["decision"] = self._serialize_ofs_decision(stk_ofa_decision)
         report_bag["b_ofs"]["stock"]["net_score"] = stk_ofs_score.net_score
         report_bag["b_ofs"]["stock"]["long_score"] = stk_ofs_score.long_score
         report_bag["b_ofs"]["stock"]["entry_quality_score"] = stk_ofs_score.entry_quality_score
+        report_bag["b_ofs"]["stock"]["etf_ofs_override"] = etf_ofs_override
 
         # ========== 8. Global bias filter ==========
         global_bias_filter = GlobalBiasFilter(
             flow_energy_min=20.0,
-            net_score_min=4.0,
+            net_score_min=12 if stk_ofs_result.phase == SessionPhase.MATURE else 4.0,
             exhaustion_max=50.0,
             confidence_min=50.0,
             fade_exhaustion_min=60.0
@@ -431,6 +445,10 @@ class SymbolAgent:
             'confidence': etf_ofa_decision.confidence,
         }
         global_bias = global_bias_filter.check_etf_bias(etf_signal)
+
+        if not global_bias.allow_long and etf_ofs_override:
+            global_bias.allow_long = True
+            global_bias.reason = "Stock OFS momentum override"
 
         report_bag["global_bias"]["etf_signal"] = etf_signal
         report_bag["global_bias"]["allow_long"] = global_bias.allow_long
@@ -523,8 +541,14 @@ class SymbolAgent:
         ema39 = candles_15min[-1].ema39
         atr = candles_15min[-1].atr
         band_multiplier = 4.0
-        if self.ib_analysis.bias == IBBias.STRONG_BULLISH and self.ib_candle.open > ema39 + 2 * atr and self.ib_candle.close < ema39 + 3.5 * atr:
+        if self.ib_analysis.bias == IBBias.STRONG_BULLISH and self.ib_candle.open > self.ib_candle.ema39 + 2 * self.ib_candle.atr and self.ib_candle.close < self.ib_candle.ema39 + 3.5 * self.ib_candle.atr:
             band_multiplier = 5
+        if etf_ofs_override:
+            if self.ib_candle.close > self.ib_candle.ema39 + 3 * self.ib_candle.atr:
+                band_multiplier = 6.0
+            else:
+                band_multiplier = 5.0
+
         block_wait_trigger = False
         if self.ib_analysis.bias in (IBBias.STRONG_BEARISH, IBBias.BEARISH) and current_5min_candle.close < self.daily_stats.ema20:# < self.daily_stats.ema39:
             report_bag["outcome"]["action"] = "Hard blocked wait trigger"
@@ -558,12 +582,21 @@ class SymbolAgent:
                 report_bag["outcome"]["skip_reason"] = "15min CD volume support very weak on extended session"
                 block_wait_trigger = True
 
+            if cd_state.cd_momentum == CDMomentum.STRONG_SELLING and self.cd_tracker_15min.get_state().cd_momentum == CDMomentum.STRONG_SELLING:
+                report_bag["outcome"]["action"] = "Hard blocked wait trigger"
+                report_bag["outcome"]["skip_reason"] = "15min CD momentum strong selling"
+                block_wait_trigger = True
+            if msc_result["structure_allows_short"]:
+                report_bag["outcome"]["action"] = "Hard blocked wait trigger"
+                report_bag["outcome"]["skip_reason"] = "15min MSC structure allows short"
+                block_wait_trigger  = True
+
             trade_gate_result = self.trade_gate.should_execute_long(
                 msc_decision, self.cd_tracker_15min.get_state(),
                 self.ib_analysis, candles_15min[-1].close,
                 self.ib_candle.open, (adj_quality > 70 and block_wait_trigger == False), 50, etf_ofs_score, etf_ofa_decision, stk_ofs_score, stk_ofa_decision
             )
-            execute = trade_gate_result.execute
+            execute = trade_gate_result.execute #and etf_ofa_decision.allow_trade
 
             report_bag["c_trade_gate"] = trade_gate_result.to_dict()
         else:
@@ -575,6 +608,10 @@ class SymbolAgent:
             msc_result = msc_analyzer_5min.analyze(today_5min_candles, ema39, atr, self.daily_stats.atr, cd_momentum=self.cd_tracker_15min.get_state().cd_momentum.value)
             msc_decision = msc_result["trade_decision"]
             adj_quality = msc_result.get("adjusted_quality")
+            if msc_result["structure_allows_short"]:
+                report_bag["outcome"]["action"] = "Hard blocked wait trigger"
+                report_bag["outcome"]["skip_reason"] = "5min MSC structure allows short"
+                block_wait_trigger  = True
             report_bag["msc"]["trade_decision"] = msc_decision.to_dict()
             trade_gate_result = self.trade_gate.should_execute_long(
                 msc_decision, self.cd_tracker.get_state(),
@@ -597,8 +634,16 @@ class SymbolAgent:
 
         # ========== 12. Trade decision logic ==========
         bias_allows = global_bias.allow_long or global_bias.allow_fade_short
-        stock_allows = stk_ofa_decision.direction == "long" and stk_ofa_decision.allow_trade
+        stock_allows = (stk_ofa_decision.direction == "long" or (stk_ofa_decision.direction == "short" and stk_ofa_decision.action == TradeAction.FADE_SHORT )) and stk_ofa_decision.allow_trade
         report_bag["b_ofs"]["stock"]["allow_long_trade"] = stock_allows
+
+        if self.daily_trend["down_score"] >= 4 and current_5min_candle.close < self.ib_candle.high:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = "Daily trend strong down and price below IB high"
+            report_bag["msc"]["setup"] = "skipped"
+            report_bag["msc"]["adjusted_signal"] = "none"
+            report_bag["c_trade_gate"]["execute"] = False
+            return report_bag
 
         if not bias_allows:
             report_bag["outcome"]["action"] = "skipped"
@@ -699,6 +744,109 @@ class SymbolAgent:
             # await self._save_scan_report(report_bag)
         return report_bag
 
+    def analyze_daily_trend(self, days: List[DailyStats]) -> dict:
+        """
+        Analyze trend using 3 days of EMA data
+
+        Args:
+            days: [day_before_yesterday, yesterday, today] - oldest to newest
+
+        Returns:
+            dict with trend assessment
+        """
+        if len(days) < 3:
+            return {'trend': 'insufficient_data', 'strength': 0, 'trade_bias': 'none'}
+
+        day0, day1, day2 = days[-1], days[-2], days[-3]  # oldest to newest (day0=oldest, day2=most recent)
+
+        # === 1. Structure Check ===
+        bullish_stack = day2.ema8 > day2.ema20 > day2.ema39
+        bearish_stack = day2.ema8 < day2.ema20 < day2.ema39
+
+        # === 2. Spread Analysis (widening/narrowing) ===
+        spread_0 = abs(day0.ema39 - day0.ema8) / day0.close * 100
+        spread_1 = abs(day1.ema39 - day1.ema8) / day1.close * 100
+        spread_2 = abs(day2.ema39 - day2.ema8) / day2.close * 100
+
+        widening = spread_2 > spread_1 > spread_0
+        narrowing = spread_2 < spread_1 < spread_0
+
+        # === 3. EMA Slopes (all 3 days) ===
+        ema8_falling = day2.ema8 < day1.ema8 < day0.ema8
+        ema8_rising = day2.ema8 > day1.ema8 > day0.ema8
+        ema20_falling = day2.ema20 < day1.ema20 < day0.ema20
+        ema20_rising = day2.ema20 > day1.ema20 > day0.ema20
+
+        # === 4. Price Position ===
+        price_below_all = day2.close < day2.ema8 < day2.ema20 < day2.ema39
+        price_above_all = day2.close > day2.ema8 > day2.ema20 > day2.ema39
+
+        # === 5. Closes Trending ===
+        closes_falling = day2.close < day1.close < day0.close
+        closes_rising = day2.close > day1.close > day0.close
+
+        # === Scoring ===
+        down_score = 0
+        up_score = 0
+
+        # Structure (2 pts)
+        if bearish_stack: down_score += 2
+        if bullish_stack: up_score += 2
+
+        # Spread widening (2 pts)
+        if bearish_stack and widening: down_score += 2
+        if bullish_stack and widening: up_score += 2
+
+        # EMA slopes (2 pts)
+        if ema8_falling and ema20_falling: down_score += 2
+        if ema8_rising and ema20_rising: up_score += 2
+
+        # Price position (1 pt)
+        if price_below_all: down_score += 1
+        if price_above_all: up_score += 1
+
+        # Closes trending (1 pt)
+        if closes_falling: down_score += 1
+        if closes_rising: up_score += 1
+
+        # === Determine Trend ===
+        # Max score = 8
+
+        if down_score >= 6:
+            trend = 'strong_down'
+            trade_bias = 'short_only'
+        elif down_score >= 4:
+            trend = 'down'
+            trade_bias = 'prefer_short'
+        elif up_score >= 6:
+            trend = 'strong_up'
+            trade_bias = 'long_only'
+        elif up_score >= 4:
+            trend = 'up'
+            trade_bias = 'prefer_long'
+        else:
+            trend = 'mixed'
+            trade_bias = 'neutral'
+
+        # === Exhaustion Check ===
+        exhaustion = False
+        if bearish_stack and narrowing:
+            exhaustion = True
+            trade_bias = 'avoid_short'  # Override
+        if bullish_stack and narrowing:
+            exhaustion = True
+            trade_bias = 'avoid_long'  # Override
+
+        return {
+            'trend': trend,
+            'down_score': down_score,
+            'up_score': up_score,
+            'widening': widening,
+            'narrowing': narrowing,
+            'exhaustion': exhaustion,
+            'trade_bias': trade_bias,
+            'spreads': [round(spread_0, 3), round(spread_1, 3), round(spread_2, 3)]
+        }
     def check_trigger_gate(
             self,
             setup,  # PendingSetup from pending_tracker

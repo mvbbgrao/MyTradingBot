@@ -26,7 +26,7 @@ class IntraDayScreenerService:
     """
     
     def __init__(self, 
-                 ticker_file_path: str = "data/tickers.txt",
+                 ticker_file_path: str = "data/input_to_screener.txt",
                  logger: Optional[logging.Logger] = None):
         """
         Initialize the IntraDay Screener Service.
@@ -102,8 +102,7 @@ class IntraDayScreenerService:
             "filter": [
                 {"left": "close", "operation": "in_range", "right": [8, 80]},
                 {"left": "average_volume_10d_calc", "operation": "greater", "right": 2000000},
-                {"left": "ADR", "operation": "egreater", "right": 0.95},
-                {"left": "EMA120|5", "operation": "less", "right": "close|5"}
+                {"left": "ADR", "operation": "egreater", "right": 0.95}
             ],
             "filter2": {
                 "operator": "and",
@@ -306,7 +305,7 @@ class IntraDayScreenerService:
                 await self._create_backup()
             
             # Write new tickers
-            with open(self.ticker_file_path, 'a') as f:
+            with open(self.ticker_file_path, 'r') as f:
                 for ticker in tickers:
                     f.write(f"{ticker}\n")
             
@@ -339,7 +338,7 @@ class IntraDayScreenerService:
         except Exception as e:
             self.logger.error(f"Failed to create backup: {e}")
     
-    async def _cleanup_old_backups(self, keep_count: int = 26):
+    async def _cleanup_old_backups(self, keep_count: int = 52):
         """
         Remove old backup files, keeping only the most recent ones.
         

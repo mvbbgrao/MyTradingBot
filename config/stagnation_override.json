@@ -1,0 +1,5 @@
+{
+    "prove_stagnation_minutes": 45,
+    "prove_min_r_by_timeout": 0.08,
+    "override_until": "2026-01-31T16:00:00"
+}

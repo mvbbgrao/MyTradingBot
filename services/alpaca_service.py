@@ -59,6 +59,45 @@ class AlpacaService:
             print(f"Error fetching quote for {symbol}: {e}")
             return {}
 
+    async def fetch_bars(
+            self,
+            session: aiohttp.ClientSession,
+            symbol: str,
+            start_time: datetime,
+            timeframe: str = "1Min",
+            limit: int = 50
+    ) -> Optional[List[Dict]]:
+        """Fetch 1-minute bars directly from Alpaca API starting from a specific time."""
+        try:
+            # Ensure start_time is timezone-aware (UTC for Alpaca API)
+            if start_time.tzinfo is None:
+                pst = pytz.timezone("US/Pacific")
+                start_time = pst.localize(start_time)
+
+            # Convert to UTC ISO format for Alpaca
+            start_utc = start_time.astimezone(pytz.UTC)
+            start_str = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # Alpaca bars endpoint
+            url = f"{self.base_url}/stocks/{symbol}/bars"
+            params = {
+                "timeframe": timeframe,
+                "start": start_str,
+                "limit": limit,
+            }
+
+
+            async with session.get(url, params=params, headers=self.headers) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    return data.get("bars", [])
+                else:
+                    print(f"{symbol}: Bars API returned status {response.status}")
+                    return None
+        except Exception as e:
+            print(f"{symbol}: Failed to fetch bars: {e}")
+            return None
+
     async def get_15min_bars(self, symbol: str, limit: int = 400) -> List[Dict]:
         url = f"{self.base_url}/stocks/bars"
         end_utc = datetime.now(tz=dt_timezone.utc)

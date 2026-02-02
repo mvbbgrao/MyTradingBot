@@ -5,6 +5,9 @@ from pathlib import Path
 from datetime import datetime, timedelta, date
 import time
 import json
+
+import pytz
+
 from data.position_respository import TradePositionRepository
 from data.scan_report_repository import ScanReportRepository
 from services.candle_models import ZigZagSignalType, Candle
@@ -15,6 +18,7 @@ from services.daily_stats_service import DailyStatsService, DailyStats
 from config.settings import (
     DATABASE_PATH, LAST_TRADING_DAY, TRADE_CONFIG_FILE,  TICKERS_FILE
 )
+from trading.candle_enricher import CandleEnricher
 from trading.hybrid_adaptive_analyzer import (
     HybridAdaptiveAnalyzer, HybridConfig, HybridAnalysisInput, HybridAnalysisResult
 )
@@ -173,16 +177,13 @@ class ScannerService:
             config=HybridConfig()
         )
 
-        # Use candles_1min timestamp if available, otherwise use 15min
-        current_time = candles_1min[-5].timestamp + timedelta(minutes=5) if len(candles_1min) >= 5 else candles_15min[
-            -1].timestamp
 
         result = analyzer.analyze(
             HybridAnalysisInput(
                 candles_1min=candles_1min,
                 candles_5min=candles_5min,
                 candles_15min=candles_15min,
-                current_time=current_time,
+                current_time=datetime.now(pytz.timezone('US/Pacific')),
                 symbol=ticker,
                 ib_high=ib_candle.high,
                 ib_low=ib_candle.low,
@@ -201,8 +202,9 @@ class ScannerService:
             config_data = json.load(config_file)
             self.trade_config = TradeConfig(**config_data)
         self.logger.info(f"Loaded trade config from {self.trade_config_file}")
-        if self.trade_config.do_intra_scan:
-            await self.screener_service.check_and_run_quarter_hour()
+
+        # if self.trade_config.do_intra_scan:
+        #     await self.screener_service.check_and_run_quarter_hour()
 
         tickers = self.load_tickers()
         if not tickers:
@@ -309,13 +311,26 @@ class ScannerService:
                     self.candlestick_service.get_combined_bars(etf, daily_context, "5min"),
                     self.candlestick_service.get_first_hour_bars(etf),
                 )
+                candle_enricher = CandleEnricher()
+                # candle_enricher.enrich_all_sessions(candles_5min, include_eth=False)
+                # today_5min_candles = [candle for candle in candles_5min if
+                #                       candle.timestamp.date() == candles_5min[-1].timestamp.date()]
+                # today_15min_candles = [candle for candle in candles_15min if
+                #                        candle.timestamp.date() == candles_5min[-1].timestamp.date()]
 
-                ib_candle = self.candlestick_service.get_ib_candle(etf)
+                # is_15min_boundary = len(today_5min_candles) % 3 == 0
+                # if is_15min_boundary:
+                #     candle_enricher.enrich_all_sessions(candles_15min, include_eth=False)
+
+                # ib_candle = None
+                # if today_15min_candles and len(today_15min_candles) > 0:
+                #     ib_candle = today_15min_candles[0]
+                ib_candle =self.candlestick_service.get_ib_candle(etf)
 
                 if not candles_15min or len(candles_15min) < 2 or not ib_candle:
                     return (etf, None)
 
-                prev_daily_stats = self.daily_stats_service.load_last_n_days(etf, LAST_TRADING_DAY, 5)
+                prev_daily_stats = self.daily_stats_service.load_last_n_days(etf, LAST_TRADING_DAY, 3)
                 if not prev_daily_stats:
                     return (etf, None)
 

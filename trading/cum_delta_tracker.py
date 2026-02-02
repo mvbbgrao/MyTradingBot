@@ -746,7 +746,7 @@ class SessionFlowGate:
     STRONG_RECOVERY_PCT = 70
 
     # Volume Thresholds (as in your existing gate)
-    RVOL_BLOCK = 0.999
+    RVOL_BLOCK = 0.989
     RVOL_MIN_BREAKOUT = 1.5
     RVOL_MIN_OTHER = 1.2
     RVOL_STRONG = 2.0

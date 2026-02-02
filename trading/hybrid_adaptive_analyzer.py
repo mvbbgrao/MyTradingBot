@@ -346,9 +346,10 @@ class HybridAdaptiveAnalyzer:
         return list(candles[-lookback:])
 
     def get_pattern_candles(
-        self,
-        ofa_config: "OFConfig",
-        input_data: HybridAnalysisInput
+            self,
+            pattern_tf: int,
+            lookback: int,
+            input_data: HybridAnalysisInput
     ) -> List[Any]:
         """
         Get pattern candles for the phase.
@@ -359,12 +360,12 @@ class HybridAdaptiveAnalyzer:
         - Mature (15-min flow): Use 15-min patterns
         """
         # Pattern timeframe matches flow timeframe, but 1-min flow uses 5-min patterns
-        if ofa_config.timeframe == 1:
+        if pattern_tf == 1:
             tf = 5  # 1-min flow uses 5-min patterns
         else:
-            tf = ofa_config.timeframe
+            tf = pattern_tf
 
-        lookback = ofa_config.confidence_lookback
+        # lookback = ofa_config.confidence_lookback
 
         if tf == 5:
             candles = input_data.candles_5min
@@ -487,7 +488,7 @@ class HybridAdaptiveAnalyzer:
 
         # Determine pattern timeframe (1-min flow uses 5-min patterns)
         pattern_tf = 5 if ofa_config.timeframe == 1 else ofa_config.timeframe
-
+        pattern_tf = 15 if phase == SessionPhase.MATURE else pattern_tf
         notes.append(f"[HYBRID] {symbol} | {phase.label} | Scan #{scan_number}")
         notes.append(f"[HYBRID] Flow: {ofa_config.timeframe}min | Pattern: {pattern_tf}min")
 
@@ -503,7 +504,7 @@ class HybridAdaptiveAnalyzer:
         # 2. GET CANDLES (native timeframes, no aggregation)
         # ---------------------------------------------------------------------
         flow_candles = self.get_flow_candles(ofa_config, input_data)
-        pattern_candles = self.get_pattern_candles(ofa_config, input_data)
+        pattern_candles = self.get_pattern_candles(pattern_tf, ofa_config.confidence_lookback, input_data)
 
         notes.append(f"[HYBRID] Flow candles: {len(flow_candles)} × {ofa_config.timeframe}min")
         notes.append(f"[HYBRID] Pattern candles: {len(pattern_candles)} × {pattern_tf}min")
@@ -682,7 +683,7 @@ class HybridAdaptiveAnalyzer:
         elif phase == SessionPhase.MATURE:
             # Late session - more conservative
             adjusted.min_confidence = max(adjusted.min_confidence, 55.0)
-            adjusted.min_net_score = max(adjusted.min_net_score, 15.0)
+            adjusted.min_net_score = max(adjusted.min_net_score, 12.0)
 
         return adjusted
 

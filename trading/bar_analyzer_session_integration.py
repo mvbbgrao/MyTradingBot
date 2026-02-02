@@ -404,14 +404,97 @@ class SessionAwareBarAnalyzer:
         ib_position = get_ib_position_info(self._session_ctx, current_price)
 
         # Apply adjustments
-        adjusted_result = self._apply_phase_adjustments(
+        adjusted_result = self._apply_phase_adjustments(current_price,
             bar_result, self._session_ctx, adjustment, ib_position
         )
 
         return adjusted_result
+    def check_ib_structure_for_long(self, ctx: SessionContext, current_price: float) -> dict:
+        """
+        Check if IB structure permits long entry.
+        """
+        if not ctx.ib_complete:
+            return {'allow_long': True, 'reason': 'IB not complete', 'structure': 'forming'}
 
+        ib_high = ctx.ib_high
+        ib_low = ctx.ib_low
+        ib_range = ib_high - ib_low
+        ib_mid = ctx.ib_mid if hasattr(ctx, 'ib_mid') else (ib_high + ib_low) / 2
+
+        if ib_range <= 1e-9:
+            return {'allow_long': True, 'reason': 'IB range too small', 'structure': 'invalid'}
+
+        # Extension levels
+        ib_ext_1_down = ib_low - ib_range
+        ib_ext_2_down = ib_low - (2 * ib_range)
+
+        # Break direction
+        broke_down = ctx.lod < ib_low
+        broke_up = ctx.hod > ib_high
+
+        # Extension hits
+        hit_ext_1_down = ctx.lod <= ib_ext_1_down
+        hit_ext_2_down = ctx.lod <= ib_ext_2_down
+
+        # Current position
+        price_above_ib_mid = current_price > ib_mid
+
+        # =================================================================
+        # LOGIC
+        # =================================================================
+
+        if broke_down and (hit_ext_1_down or hit_ext_2_down):
+            ext_hit = "2x" if hit_ext_2_down else "1x"
+
+            if current_price < ib_low:
+                return {
+                    'allow_long': False,
+                    'reason': f"IB broke down, hit {ext_hit} ext, below IB low",
+                    'structure': 'bearish_extended'
+                }
+            elif not price_above_ib_mid:
+                return {
+                    'allow_long': False,
+                    'reason': f"IB broke down, hit {ext_hit} ext, below IB mid",
+                    'structure': 'bearish_extended'
+                }
+            else:
+                return {
+                    'allow_long': True,
+                    'reason': f"IB broke down, hit {ext_hit} ext, reclaimed IB mid",
+                    'structure': 'bearish_reclaiming'
+                }
+
+        elif broke_down:
+            if not price_above_ib_mid:
+                return {
+                    'allow_long': False,
+                    'reason': "IB broke down, below IB mid",
+                    'structure': 'bearish_shallow'
+                }
+            return {
+                'allow_long': True,
+                'reason': "IB broke down shallow, above IB mid",
+                'structure': 'bearish_shallow'
+            }
+
+        elif broke_up:
+            if price_above_ib_mid:
+                return {
+                    'allow_long': True,
+                    'reason': "IB broke up, bullish",
+                    'structure': 'bullish'
+                }
+            return {
+                'allow_long': False,
+                'reason': "IB broke up but failed, below IB mid",
+                'structure': 'bullish_failed'
+            }
+
+        return {'allow_long': True, 'reason': "Inside IB", 'structure': 'inside_ib'}
     def _apply_phase_adjustments(
         self,
+        current_price : float,
         bar_result: BarAnalysisResult,
         ctx: SessionContext,
         adjustment: PhaseAdjustment,
@@ -578,8 +661,12 @@ class SessionAwareBarAnalyzer:
             is_long = bar_result.signal in [EntrySignal.ENTER_LONG, EntrySignal.WAIT_LONG]
             is_short = bar_result.signal in [EntrySignal.ENTER_SHORT, EntrySignal.WAIT_SHORT]
 
+            at_ib = False
+            if ctx.bar_timeframe_minutes == 5:
+                at_ib = ctx.current_bar_idx + 1 < ctx.ib_bars * 2
+
             # Block trades against edge position
-            if ib_position.near_low and is_short:
+            if ib_position.near_low and is_short and not at_ib:
                 adjusted_signal = EntrySignal.NO_TRADE
                 signal_modified = True
                 modification_reason = f"Inside IB near low ({ib_position.position_pct:.0%}) - avoid shorts"
@@ -605,7 +692,7 @@ class SessionAwareBarAnalyzer:
                     avoid_direction=final_avoid_direction,
                 )
 
-            if ib_position.near_high and is_long:
+            if ib_position.near_high and is_long and not at_ib:
                 adjusted_signal = EntrySignal.NO_TRADE
                 signal_modified = True
                 modification_reason = f"Inside IB near high ({ib_position.position_pct:.0%}) - avoid longs"
@@ -630,7 +717,35 @@ class SessionAwareBarAnalyzer:
                     prefer_direction=final_prefer_direction,
                     avoid_direction=final_avoid_direction,
                 )
+        # =====================================================================
+        # IB BREAK STRUCTURE CHECK
+        # =====================================================================
 
+        is_long_signal = bar_result.signal in [EntrySignal.ENTER_LONG, EntrySignal.WAIT_LONG]
+
+        if ctx.ib_complete and is_long_signal:
+            ib_structure = self.check_ib_structure_for_long(ctx, current_price)
+
+            if not ib_structure['allow_long']:
+                return SessionAwareResult(
+                    bar_analysis=bar_result,
+                    session_phase=ctx.phase,
+                    phase_confidence=ctx.phase_confidence,
+                    recommended_style=ctx.recommended_style,
+                    adjustment=adjustment,
+                    adjusted_quality=0,
+                    adjusted_signal=EntrySignal.NO_TRADE,
+                    signal_modified=True,
+                    modification_reason=f"IB Structure: {ib_structure['reason']}",
+                    ib_high=ctx.ib_high,
+                    ib_low=ctx.ib_low,
+                    ib_complete=ctx.ib_complete,
+                    current_ib_extension=ctx.current_ib_extension,
+                    range_spent_pct=ctx.range_spent_pct,
+                    position_size_mult=0,
+                    prefer_direction="none",
+                    avoid_direction="long",
+                )
         # =====================================================================
         # SIGNAL MODIFICATION LOGIC (existing)
         # =====================================================================

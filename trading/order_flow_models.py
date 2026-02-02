@@ -446,7 +446,7 @@ class OFConfig:
             inside_breakout_min_body=0.42,
 
             # ATR
-            atr_period=15,
+            atr_period=14,
 
             # Pattern weight
             pattern_weight=0.12,
@@ -621,7 +621,7 @@ class OFConfig:
             "ib": cls.for_ib,
             "post_ib": cls.for_post_ib,
             "mid_session": cls.for_5min,
-            "mature": cls.for_5min, # cls.for_15min,
+            "mature": cls.for_5min,
         }
         factory = factories.get(phase, cls.for_5min)
         return factory()
