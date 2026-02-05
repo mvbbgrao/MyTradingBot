@@ -403,23 +403,23 @@ class TradeMonitor:
 
         # Optional mapping from settings.py into state machine knobs (keeps single source of truth)
         # You can comment these out if you want config dict to fully control behavior.
-        # if DO_BREAK_EVEN:
-        #     if isinstance(BREAK_EVEN_AT_R, (int, float)) and BREAK_EVEN_AT_R > 0:
-        #         self.config["protect_at_r"] = float(BREAK_EVEN_AT_R)
-        #     if isinstance(BREAK_EVEN_OFFSET_R, (int, float)):
-        #         self.config["protect_stop_offset_r"] = float(BREAK_EVEN_OFFSET_R)
-        #
-        # if isinstance(TRAIL_AT_R, (int, float)) and TRAIL_AT_R > 0:
-        #     self.config["trail_at_r"] = float(TRAIL_AT_R)
-        #
-        # if isinstance(ATR_MULT, (int, float)) and ATR_MULT > 0:
-        #     self.config["atr_multiple"] = float(ATR_MULT)
-        #
-        # if isinstance(EMA_BUFFER_ATR, (int, float)) and EMA_BUFFER_ATR >= 0:
-        #     self.config["ema_atr_buffer"] = float(EMA_BUFFER_ATR)
-        #
-        # if isinstance(TRAIL_CHOOSE, str) and TRAIL_CHOOSE:
-        #     self.config["trail_choose"] = TRAIL_CHOOSE
+        if DO_BREAK_EVEN:
+            if isinstance(BREAK_EVEN_AT_R, (int, float)) and BREAK_EVEN_AT_R > 0:
+                self.config["protect_at_r"] = float(BREAK_EVEN_AT_R)
+            if isinstance(BREAK_EVEN_OFFSET_R, (int, float)):
+                self.config["protect_stop_offset_r"] = float(BREAK_EVEN_OFFSET_R)
+
+        if isinstance(TRAIL_AT_R, (int, float)) and TRAIL_AT_R > 0:
+            self.config["trail_at_r"] = float(TRAIL_AT_R)
+
+        if isinstance(ATR_MULT, (int, float)) and ATR_MULT > 0:
+            self.config["atr_multiple"] = float(ATR_MULT)
+
+        if isinstance(EMA_BUFFER_ATR, (int, float)) and EMA_BUFFER_ATR >= 0:
+            self.config["ema_atr_buffer"] = float(EMA_BUFFER_ATR)
+
+        if isinstance(TRAIL_CHOOSE, str) and TRAIL_CHOOSE:
+            self.config["trail_choose"] = TRAIL_CHOOSE
 
         # Repository init
         self._repo_initialized = False

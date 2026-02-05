@@ -259,8 +259,10 @@ class SymbolAgent:
             "volume": candle.volume,
             "atr": getattr(candle, 'atr', None),
             "ema39": getattr(candle, 'ema39', None),
+            "ema39_slope": getattr(candle, 'ema39_slope', None),
             "vwap": getattr(candle, 'vwap', None),
-            "delta": getattr(candle, 'delta', None),
+            "delta": getattr(candle, 'cum_delta', None),
+            "composite_delta": getattr(candle, 'composite_delta', None),
         }
 
     async def process(self, trade_config:TradeConfig,  etf_ofs_results: Dict[str, HybridAnalysisResult]) -> Dict[str, Any]:
@@ -356,6 +358,7 @@ class SymbolAgent:
             return report_bag
         if self.daily_trend is None:
             self.daily_trend = self.analyze_daily_trend(self.prev_daily_stats)
+        report_bag["daily_trend"] = self.daily_trend
         # ========== 5. Get IB data ==========
         # candles_1min = await self.candlestick_service.get_first_hour_bars(self.symbol)
         if self.ib_candle is None:
@@ -637,9 +640,25 @@ class SymbolAgent:
         stock_allows = (stk_ofa_decision.direction == "long" or (stk_ofa_decision.direction == "short" and stk_ofa_decision.action == TradeAction.FADE_SHORT )) and stk_ofa_decision.allow_trade
         report_bag["b_ofs"]["stock"]["allow_long_trade"] = stock_allows
 
-        if self.daily_trend["down_score"] >= 4 and current_5min_candle.close < self.ib_candle.high:
+        if self.daily_trend["down_score"] >= 4 and (current_5min_candle.close < self.ib_candle.high or self.cd_tracker.get_state().rvol_cum <= 0.84 ):
             report_bag["outcome"]["action"] = "skipped"
             report_bag["outcome"]["skip_reason"] = "Daily trend strong down and price below IB high"
+            report_bag["msc"]["setup"] = "skipped"
+            report_bag["msc"]["adjusted_signal"] = "none"
+            report_bag["c_trade_gate"]["execute"] = False
+            return report_bag
+
+        if candles_15min[-1].ema39_slope < -0.05:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = "15min EMA39 slope very strongly negative"
+            report_bag["msc"]["setup"] = "skipped"
+            report_bag["msc"]["adjusted_signal"] = "none"
+            report_bag["c_trade_gate"]["execute"] = False
+            return report_bag
+
+        if candles_15min[-1].close < ema39 and  self.daily_trend["down_score"] > 6:
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = "15min close below EMA39 in strong daily downtrend"
             report_bag["msc"]["setup"] = "skipped"
             report_bag["msc"]["adjusted_signal"] = "none"
             report_bag["c_trade_gate"]["execute"] = False
@@ -1050,7 +1069,7 @@ class SymbolAgent:
 
     def _is_wait_signal(self, result_dict: Dict[str, Any]) -> bool:
         signal_type = result_dict.get("adjusted_signal") or ''
-        return 'wait' in signal_type.lower()
+        return 'wait_l' in signal_type.lower()
 
     def _register_pending_setup(self, result_dict: Dict[str, Any], candle: Candle) -> None:
         """Register a wait signal as pending setup"""

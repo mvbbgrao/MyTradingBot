@@ -987,11 +987,24 @@ class SessionFlowGate:
                 state.cd_making_new_lows and
                 direction == "short"
         )
+        good_quality_bullish = (
+                quality > 84 and
+                direction == "long"
+        )
+
+        good_quality_bearish = (
+                quality > 84 and
+                direction == "short"
+        )
 
         cd_override_active = cd_exceptionally_bullish or cd_exceptionally_bearish
 
         # Relaxed threshold when CD is exceptional (0.70 vs 0.999)
         effective_rvol_block = 0.70 if cd_override_active else cls.RVOL_BLOCK
+        if not cd_override_active:
+            # Also allow good quality setups to benefit from a mild override
+            if good_quality_bullish or good_quality_bearish:
+                effective_rvol_block = 0.85
 
         # Log the override for debugging
         override_note = ""

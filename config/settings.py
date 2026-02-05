@@ -8,7 +8,7 @@ PARTIAL_FRACTION = 0.25      # take 1/4
 DO_BREAK_EVEN = True
 BREAK_EVEN_AT_R = 0.9        # earlier risk compression
 BREAK_EVEN_USE_CASH = False
-BREAK_EVEN_OFFSET_R = -0.10  # BE - 0.1R to avoid BE wiggles
+BREAK_EVEN_OFFSET_R = -0.5  # BE - 0.1R to avoid BE wiggles
 
 DO_TRAIL = True
 TRAIL_AT_R = 1.75            # start trailing earlier than 2R
@@ -26,8 +26,8 @@ USE_LEGACY_TRAIL_LOGIC = True  # to keep old behavior for comparison
 TICKERS_FILE = 'data/tickers.txt'
 TRADE_CONFIG_FILE = 'data/trade_config.json'
 # Alpaca API
-API_KEY = "PKE2XHH1ZC07KW0TJUPA"
-API_SECRET = "XwR65cNqNSdYWTfgvctAAvJJg9h1aG24PdPO3FrA"
+API_KEY = "PKREZJZNARAABXRPAMKOJXHCLI"
+API_SECRET = "H32iEjW8r2BwmRdMc5k7piNjaiGWs1BtB4GdGUJWyY3k"
 BASE_URL = "https://data.alpaca.markets/v2"
 USE_GPTED_VP_ANALYSIS = False
 # Database Configuration
@@ -45,7 +45,7 @@ EXECUTION_TOLERANCE = 0.02  # Up to 15 cents slippage
 BREAK_EVEN_FACTOR = 1.1  # Move stop to break-even after 110% of target reached
 TICK_SIZE = 0.01  # Minimum price increment
 EXIT_ALL_TIME = "12:55"  # PST Time to exit all positions
-LAST_TRADING_DAY = "2026-01-29"
+LAST_TRADING_DAY = "2026-02-04"
 
 # Position Management
 POSITION_TIMEOUT = 300    # Maximum time in position (minutes)

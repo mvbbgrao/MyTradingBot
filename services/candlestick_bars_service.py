@@ -34,6 +34,7 @@ from config.settings import (
     DATABASE_PATH, API_KEY, API_SECRET, BASE_URL,
     LOG_LEVEL, TRADERPOST_URL, TICKERS_FILE
 )
+from services.zigzag_service import ZigZagIndicator
 
 
 class CandleStickBarService:
@@ -950,6 +951,9 @@ class CandleStickBarService:
         else:
             for bar in db_bars:
                 candles.append(self._bar_to_candle(bar, tf_minutes))
+
+        zInd = ZigZagIndicator()
+        zInd.calculate(symbol, candles)
 
         return candles
 
