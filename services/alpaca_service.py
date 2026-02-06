@@ -3,6 +3,11 @@ from typing import Dict, List, Optional
 from datetime import datetime, timedelta, timezone as dt_timezone
 from datetime import time as dt_time
 import pytz
+import logging
+
+logger = logging.getLogger(__name__)
+
+
 class AlpacaService:
     def __init__(self, api_key: str, api_secret: str, base_url: str):
         self.api_key = api_key
@@ -23,6 +28,7 @@ class AlpacaService:
         except Exception as e:
             print(f"Error fetching quote for {symbol}: {e}")
             return None
+
     async def get_last_trade_async(self, session: aiohttp.ClientSession, symbol: str) -> Optional[Dict]:
         url = f"{self.base_url}/stocks/{symbol}/trades/latest"
         try:
@@ -33,6 +39,7 @@ class AlpacaService:
         except Exception as e:
             print(f"Error fetching quote for {symbol}: {e}")
             return None
+
     async def get_latest_quote(self, symbol: str) -> Dict:
         """Get latest quote for a symbol"""
         url = f"{self.base_url}/stocks/quotes/latest"
@@ -67,36 +74,51 @@ class AlpacaService:
             timeframe: str = "1Min",
             limit: int = 50
     ) -> Optional[List[Dict]]:
-        """Fetch 1-minute bars directly from Alpaca API starting from a specific time."""
-        try:
-            # Ensure start_time is timezone-aware (UTC for Alpaca API)
-            if start_time.tzinfo is None:
-                pst = pytz.timezone("US/Pacific")
-                start_time = pst.localize(start_time)
+        """
+        Fetch bars directly from Alpaca API starting from a specific time.
 
-            # Convert to UTC ISO format for Alpaca
-            start_utc = start_time.astimezone(pytz.UTC)
-            start_str = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        IMPORTANT: Connection errors (aiohttp.ClientError, TimeoutError) are
+        intentionally NOT caught here so that upstream retry wrappers can
+        handle them with exponential backoff.
 
-            # Alpaca bars endpoint
-            url = f"{self.base_url}/stocks/{symbol}/bars"
-            params = {
-                "timeframe": timeframe,
-                "start": start_str,
-                "limit": limit,
-            }
+        Only non-retryable errors (e.g. JSON parsing) are caught and return None.
+        HTTP 429/5xx raise so the retry wrapper can handle them.
+        """
+        # Ensure start_time is timezone-aware (UTC for Alpaca API)
+        if start_time.tzinfo is None:
+            pst = pytz.timezone("US/Pacific")
+            start_time = pst.localize(start_time)
 
+        # Convert to UTC ISO format for Alpaca
+        start_utc = start_time.astimezone(pytz.UTC)
+        start_str = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-            async with session.get(url, params=params, headers=self.headers) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    return data.get("bars", [])
-                else:
-                    print(f"{symbol}: Bars API returned status {response.status}")
-                    return None
-        except Exception as e:
-            print(f"{symbol}: Failed to fetch bars: {e}")
-            return None
+        # Alpaca bars endpoint
+        url = f"{self.base_url}/stocks/{symbol}/bars"
+        params = {
+            "timeframe": timeframe,
+            "start": start_str,
+            "limit": limit,
+        }
+
+        # Let aiohttp.ClientError and TimeoutError propagate for retry
+        async with session.get(url, params=params, headers=self.headers) as response:
+            if response.status == 200:
+                data = await response.json()
+                return data.get("bars", [])
+            elif response.status == 429 or response.status >= 500:
+                # Raise so retry wrapper can handle with backoff
+                logger.warning(f"{symbol}: Bars API returned {response.status}")
+                raise aiohttp.ClientResponseError(
+                    request_info=response.request_info,
+                    history=response.history,
+                    status=response.status,
+                    message=f"Alpaca API {response.status}",
+                )
+            else:
+                # Client error (400, 403, 404) — not retryable
+                logger.error(f"{symbol}: Bars API returned status {response.status}")
+                return None
 
     async def get_15min_bars(self, symbol: str, limit: int = 400) -> List[Dict]:
         url = f"{self.base_url}/stocks/bars"
@@ -143,7 +165,6 @@ class AlpacaService:
                                         'volume': int(bar['v'])
                                     })
 
-
                         return bars
                     else:
                         print(f"Error fetching bars for {symbol}: {response.status}")
@@ -151,5 +172,3 @@ class AlpacaService:
         except Exception as e:
             print(f"Exception fetching bars for {symbol}: {e}")
             return []
-
-

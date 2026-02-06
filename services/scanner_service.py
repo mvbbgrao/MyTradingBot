@@ -225,7 +225,7 @@ class ScannerService:
         self.logger.info(f"Starting scan for {len(tickers)} tickers")
 
         # Limit concurrent scans to avoid pool exhaustion
-        semaphore = asyncio.Semaphore(25)  # Max 25 concurrent scans
+        semaphore = asyncio.Semaphore(20)  # Max 25 concurrent scans
 
         async def limited_scan(ticker):
             async with semaphore:

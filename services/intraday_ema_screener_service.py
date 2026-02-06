@@ -95,8 +95,12 @@ class IntraDayEMAScreenerService:
         self.download_count = 0
         self._last_seed_date: Optional[datetime] = None  # Track when we last fetched from DB
 
-        # Session for HTTP requests
+        # Session for HTTP requests (created in initialize with connection pooling)
         self.session: Optional[aiohttp.ClientSession] = None
+
+        # Retry configuration for Alpaca API calls
+        self._max_retries = 5
+        self._retry_backoff_base = 1.0  # seconds: 1, 2, 4, 8, 16
 
         # Service state
         self.is_running = False
@@ -107,10 +111,23 @@ class IntraDayEMAScreenerService:
     # -----------------------------------------------------------------------
 
     async def initialize(self):
-        """Initialize the service (create HTTP session, load state)."""
-        if not self.session:
-            timeout = aiohttp.ClientTimeout(total=30)
-            self.session = aiohttp.ClientSession(timeout=timeout)
+        """Initialize the service (create HTTP session with connection pooling, load state)."""
+        if not self.session or self.session.closed:
+            connector = aiohttp.TCPConnector(
+                limit=100,          # total connections
+                limit_per_host=30,  # per-host (data.alpaca.markets)
+                ttl_dns_cache=300,  # cache DNS for 5 min
+                enable_cleanup_closed=True,
+            )
+            timeout = aiohttp.ClientTimeout(
+                total=30,     # 30s total timeout
+                connect=10,   # 10s to establish connection
+                sock_read=20, # 20s to read response
+            )
+            self.session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=timeout,
+            )
 
         # Load EMA state from CSV if exists and is from today
         self._load_ema_state_from_csv()
@@ -119,9 +136,78 @@ class IntraDayEMAScreenerService:
 
     async def cleanup(self):
         """Cleanup resources."""
-        if self.session:
+        if self.session and not self.session.closed:
             await self.session.close()
             self.session = None
+
+    # -----------------------------------------------------------------------
+    # Retry Helper
+    # -----------------------------------------------------------------------
+
+    async def _fetch_bars_with_retry(self, symbol: str, start_time: datetime) -> Optional[List[Dict]]:
+        """
+        Fetch recent 1-minute bars from Alpaca with exponential backoff retry.
+
+        Retries on:
+        - aiohttp connection errors / timeouts
+        - HTTP 429 (rate limit) and 5xx (server errors)
+
+        Args:
+            symbol: Ticker symbol
+            start_time: Start time for bars
+
+        Returns:
+            List of bars or None if all retries exhausted
+        """
+        for attempt in range(self._max_retries + 1):
+            try:
+                bars = await self.alpaca_service.fetch_bars(
+                    session=self.session,
+                    symbol=symbol,
+                    start_time=start_time,
+                    timeframe="1Min",
+                    limit=self.bars_per_scan
+                )
+                return bars
+
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                if attempt < self._max_retries:
+                    wait = self._retry_backoff_base * (2 ** attempt)
+                    self.logger.warning(
+                        f"Alpaca connection error for {symbol} "
+                        f"(attempt {attempt + 1}/{self._max_retries + 1}): "
+                        f"{type(e).__name__}: {str(e)[:120]}, "
+                        f"retrying in {wait:.1f}s"
+                    )
+                    await asyncio.sleep(wait)
+                else:
+                    self.logger.error(
+                        f"Alpaca request failed for {symbol} after "
+                        f"{self._max_retries + 1} attempts: {e}"
+                    )
+                    return None
+
+            except Exception as e:
+                # Non-retryable errors (e.g. parsing, key errors)
+                err_str = str(e).lower()
+                is_retryable = any(kw in err_str for kw in
+                                   ["max retries", "429", "rate limit", "timeout",
+                                    "connection", "503", "502", "500"])
+
+                if is_retryable and attempt < self._max_retries:
+                    wait = self._retry_backoff_base * (2 ** attempt)
+                    self.logger.warning(
+                        f"Retryable error for {symbol} "
+                        f"(attempt {attempt + 1}/{self._max_retries + 1}): "
+                        f"{type(e).__name__}: {str(e)[:120]}, "
+                        f"retrying in {wait:.1f}s"
+                    )
+                    await asyncio.sleep(wait)
+                else:
+                    self.logger.error(f"Error fetching bars for {symbol}: {e}")
+                    return None
+
+        return None
 
     # -----------------------------------------------------------------------
     # Database Methods
@@ -386,7 +472,7 @@ class IntraDayEMAScreenerService:
 
     async def _fetch_recent_bars(self, symbol: str, start_time: datetime) -> Optional[List[Dict]]:
         """
-        Fetch recent 1-minute bars from Alpaca.
+        Fetch recent 1-minute bars from Alpaca with retry.
 
         Args:
             symbol: Ticker symbol
@@ -395,18 +481,7 @@ class IntraDayEMAScreenerService:
         Returns:
             List of bars or None if failed
         """
-        try:
-            bars = await self.alpaca_service.fetch_bars(
-                session=self.session,
-                symbol=symbol,
-                start_time=start_time,
-                timeframe="1Min",
-                limit=self.bars_per_scan
-            )
-            return bars
-        except Exception as e:
-            self.logger.error(f"Error fetching bars for {symbol}: {e}")
-            return None
+        return await self._fetch_bars_with_retry(symbol, start_time)
 
     # -----------------------------------------------------------------------
     # Main Screening Logic
@@ -457,7 +532,7 @@ class IntraDayEMAScreenerService:
                 self.logger.debug(f"{symbol}: No EMA seed available, skipping")
                 return None
 
-            # Fetch recent bars
+            # Fetch recent bars (now with retry)
             bars = await self._fetch_recent_bars(symbol, start_time)
 
             if not bars:
@@ -897,7 +972,7 @@ class IntraDayEMAScreenerService:
 
         self.logger.info("Starting IntraDay EMA Screener Service")
 
-        if not self.session:
+        if not self.session or self.session.closed:
             await self.initialize()
 
         self.is_running = True
