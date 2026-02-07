@@ -224,7 +224,7 @@ def get_ib_position_info(ctx: SessionContext, current_price: float) -> IBPositio
     position_pct = (current_price - ib_low) / ib_range
 
     # Edge thresholds
-    edge_threshold = 0.20  # Within 20% of edge
+    edge_threshold = 0.10  # Within 10% of edge
 
     near_low = position_pct <= edge_threshold
     near_high = position_pct >= (1.0 - edge_threshold)

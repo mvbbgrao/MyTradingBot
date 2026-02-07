@@ -1504,8 +1504,8 @@ class SessionContextBuilder:
                 # Calculate position within IB (0 = at low, 1 = at high)
                 pos_in_ib = (current_close - ctx.ib_low) / ib_range
 
-                # Define edge zones (within 25% of edges)
-                edge_threshold = 0.25
+                # Define edge zones (within 10% of edges)
+                edge_threshold = 0.10
                 near_ib_low = pos_in_ib <= edge_threshold
                 near_ib_high = pos_in_ib >= (1.0 - edge_threshold)
                 in_ib_middle = not near_ib_low and not near_ib_high
