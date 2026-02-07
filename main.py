@@ -422,7 +422,7 @@ class TradingConsoleApplication:
         while not self.shutdown_event.is_set():
             try:
                 # Force a scan NOW
-                await self.scanner_service.scan_all_tickers()
+                # await self.scanner_service.scan_all_tickers()
                 # Wait for the next exact scan time
                 await self.wait_for_next_scan()
 
