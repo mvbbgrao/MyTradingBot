@@ -545,17 +545,58 @@ class SessionFlowTracker:
             state.cd_position_in_range = 0.5
 
     def _classify_momentum(self, state: SessionFlowState) -> None:
+        """
+        Classify CD momentum based on slope direction AND absolute CD level.
+        """
         slope = state.cd_slope_bias
         pos = state.cd_position_in_range
+        cd = state.cumulative_delta
 
+        # Absolute CD level
+        cd_positive = cd > 0
+        cd_negative = cd < 0
+
+        # Position in session range
+        at_highs = pos > 0.6
+        above_mid = pos > 0.4
+        at_lows = pos < 0.4
+        below_mid = pos < 0.6
+
+        # -----------------------------------------------------------------
+        # STRONG_BUYING: Rising slope at highs, OR flat at highs with positive CD
+        # -----------------------------------------------------------------
         if slope in (CDSlopeBias.STRONG_RISING, CDSlopeBias.RISING) and pos > 0.6:
             state.cd_momentum = CDMomentum.STRONG_BUYING
+        elif slope == CDSlopeBias.FLAT and at_highs and cd_positive:
+            state.cd_momentum = CDMomentum.STRONG_BUYING
+
+        # -----------------------------------------------------------------
+        # BUYING: Rising slope, OR flat above midpoint with positive CD
+        # -----------------------------------------------------------------
         elif slope in (CDSlopeBias.RISING, CDSlopeBias.WEAK_RISING):
             state.cd_momentum = CDMomentum.BUYING
+        elif slope == CDSlopeBias.FLAT and above_mid and cd_positive:
+            state.cd_momentum = CDMomentum.BUYING
+
+        # -----------------------------------------------------------------
+        # STRONG_SELLING: Falling slope at lows, OR flat at lows with negative CD
+        # -----------------------------------------------------------------
         elif slope in (CDSlopeBias.STRONG_FALLING, CDSlopeBias.FALLING) and pos < 0.4:
             state.cd_momentum = CDMomentum.STRONG_SELLING
+        elif slope == CDSlopeBias.FLAT and at_lows and cd_negative:
+            state.cd_momentum = CDMomentum.STRONG_SELLING
+
+        # -----------------------------------------------------------------
+        # SELLING: Falling slope, OR flat below midpoint with negative CD
+        # -----------------------------------------------------------------
         elif slope in (CDSlopeBias.FALLING, CDSlopeBias.WEAK_FALLING):
             state.cd_momentum = CDMomentum.SELLING
+        elif slope == CDSlopeBias.FLAT and below_mid and cd_negative:
+            state.cd_momentum = CDMomentum.SELLING
+
+        # -----------------------------------------------------------------
+        # NEUTRAL: Everything else
+        # -----------------------------------------------------------------
         else:
             state.cd_momentum = CDMomentum.NEUTRAL
 
@@ -746,7 +787,7 @@ class SessionFlowGate:
     STRONG_RECOVERY_PCT = 70
 
     # Volume Thresholds (as in your existing gate)
-    RVOL_BLOCK = 0.989
+    RVOL_BLOCK = 1.0
     RVOL_MIN_BREAKOUT = 1.5
     RVOL_MIN_OTHER = 1.2
     RVOL_STRONG = 2.0
@@ -987,7 +1028,7 @@ class SessionFlowGate:
                 state.cd_making_new_lows and
                 direction == "short"
         )
-        good_quality_bullish = (
+        good_quality_bullish = ( 
                 quality > 84 and
                 direction == "long"
         )

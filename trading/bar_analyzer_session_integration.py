@@ -1,14 +1,19 @@
 """
-BarAnalyzer + SessionContext Integration
+BarAnalyzer + SessionContext Integration (FIXED)
 
 This module integrates SessionContext phase awareness into BarAnalyzer
 to produce phase-adjusted trading signals.
+
+FIXES:
+- Added "Inside IB" position detection for directional preference
+- Added quality requirements for middle-of-IB trades
+- Proper prefer_direction based on position within IB range
 
 Usage:
     from bar_analyzer_enhanced import BarAnalyzer
     from session_context import SessionContextBuilder, get_phase_adjustment
     from bar_analyzer_session_integration import SessionAwareBarAnalyzer
-    
+
     analyzer = SessionAwareBarAnalyzer()
     result = analyzer.analyze(candles, session_ctx, ema, atr, ...)
 """
@@ -241,12 +246,8 @@ def get_ib_position_info(ctx: SessionContext, current_price: float) -> IBPositio
         quality_penalty = 1.0  # At edge - no penalty
     else:
         prefer_direction = "none"
-        if current_price > ib_mid:
-            avoid_direction = "short"
-        else:
-            avoid_direction = "long"
-
-        quality_penalty = 0.9  # In middle - penalize
+        avoid_direction = "none"
+        quality_penalty = 0.85  # In middle - penalize
 
     return IBPositionInfo(
         inside_ib=inside_ib,
@@ -409,6 +410,7 @@ class SessionAwareBarAnalyzer:
         )
 
         return adjusted_result
+
     def check_ib_structure_for_long(self, ctx: SessionContext, current_price: float) -> dict:
         """
         Check if IB structure permits long entry.
@@ -665,7 +667,7 @@ class SessionAwareBarAnalyzer:
             if ctx.bar_timeframe_minutes == 5:
                 at_ib = ctx.current_bar_idx + 1 < ctx.ib_bars * 2
 
-            # Block trades against edge position
+                # Block trades against edge position
             if ib_position.near_low and is_short and not at_ib:
                 adjusted_signal = EntrySignal.NO_TRADE
                 signal_modified = True

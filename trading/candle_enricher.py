@@ -236,7 +236,7 @@ class CandleEnricher:
         norm = max(-1.0, min(1.0, diff / rng))
         return norm * (c.volume or 0.0)
 
-    def _calculate_delta_confidence_bar(self, c: Candle) -> int:
+    def _calculate_delta_confidence_bar(self, c: Candle) -> float:
         """
         Calculate per-bar confidence in delta estimate.
 
@@ -265,8 +265,9 @@ class CandleEnricher:
         if (c.body_frac or 0.0) > 0.7:
             confidence += 0.2
 
+            # Clamp and scale to 0-100
         confidence = max(0.0, min(1.0, confidence))
-        return int(round(confidence * 100))
+        return round(confidence * 100)
 
     # ==========================================================================
     # ENRICHMENT PRIMITIVES

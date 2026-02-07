@@ -9,6 +9,15 @@ Key Principle:
 - IB provides CONTEXT not hard blocks
 - CD and Price vs Open can override IB bias
 
+CHANGES:
+========
+1. Added rvol_cum_20 tracking for IB volume strength
+2. Added IBVolumeSupport enum for volume classification
+3. Added volume fields to IBAnalysis
+4. Added volume as Factor 7 in _classify()
+5. Updated get_trade_impact to consider volume
+6. IB without volume = weaker confidence
+
 Usage:
     from ib_analyzer import IBAnalyzer, IBAnalysis
 
@@ -60,6 +69,16 @@ class CDProgression(Enum):
     CHOPPY = "choppy"
 
 
+class IBVolumeSupport(Enum):
+    """IB volume participation classification based on rvol_cum_20."""
+    SURGING = "surging"        # rvol_cum >= 2.0 - Exceptional participation
+    STRONG = "strong"          # rvol_cum >= 1.5 - Strong participation
+    MODERATE = "moderate"      # rvol_cum >= 1.2 - Above average
+    NORMAL = "normal"          # rvol_cum >= 1.0 - Average
+    WEAK = "weak"              # rvol_cum >= 0.8 - Below average
+    VERY_WEAK = "very_weak"    # rvol_cum < 0.8 - Low participation
+
+
 # =============================================================================
 # DATA CLASSES
 # =============================================================================
@@ -104,9 +123,19 @@ class IBAnalysis:
     cd_progression: CDProgression = CDProgression.CHOPPY
     cd_direction_changes: int = 0  # How choppy was CD
 
+    # =========================================================================
+    # NEW: Volume Analysis (rvol_cum_20)
+    # =========================================================================
+    ib_rvol_cum: float = 1.0                          # rvol_cum_20 at IB close
+    ib_volume_support: IBVolumeSupport = IBVolumeSupport.NORMAL
+    ib_has_volume: bool = True                        # rvol_cum >= 1.0
+    ib_volume_surging: bool = False                   # rvol_cum >= 2.0
+    ib_volume_weak: bool = False                      # rvol_cum < 1.0
+
     # Scoring Components
     bearish_signals: int = 0
     bullish_signals: int = 0
+    volume_signals: int = 0  # NEW: Volume contribution to score
 
     def __post_init__(self):
         """Calculate derived fields."""
@@ -120,6 +149,7 @@ class IBAnalysis:
     @property
     def is_strong_bearish(self) -> bool:
         return self.bias in [IBBias.BEARISH, IBBias.STRONG_BEARISH]
+
     @property
     def is_bullish(self) -> bool:
         return self.bias in [IBBias.BULLISH, IBBias.STRONG_BULLISH, IBBias.WEAK_BULLISH]
@@ -152,6 +182,11 @@ class IBAnalysis:
             "failed_reversal": self.failed_reversal_in_ib,
             "bearish_signals": self.bearish_signals,
             "bullish_signals": self.bullish_signals,
+            # NEW: Volume fields
+            "ib_rvol_cum": round(self.ib_rvol_cum, 2),
+            "ib_volume_support": self.ib_volume_support.value,
+            "ib_has_volume": self.ib_has_volume,
+            "volume_signals": self.volume_signals,
         }
 
     def write_to(self, notes: List[str], prefix: str = "") -> None:
@@ -164,9 +199,11 @@ class IBAnalysis:
         notes.append(
             f"{p}[IB_PROGRESSION] {self.initial_direction} → {self.mid_direction} → {self.final_direction} = {self.progression.value}")
         notes.append(f"{p}[IB_CD] total={self.cd_total:.0f} progression={self.cd_progression.value}")
+        # NEW: Volume logging
+        notes.append(f"{p}[IB_VOLUME] rvol_cum={self.ib_rvol_cum:.2f} support={self.ib_volume_support.value} has_volume={self.ib_has_volume}")
         if self.failed_reversal_in_ib:
             notes.append(f"{p}[IB_DETAIL] Failed reversal detected within IB")
-        notes.append(f"{p}[IB_SIGNALS] bearish={self.bearish_signals} bullish={self.bullish_signals}")
+        notes.append(f"{p}[IB_SIGNALS] bearish={self.bearish_signals} bullish={self.bullish_signals} volume={self.volume_signals}")
 
 
 @dataclass
@@ -182,6 +219,10 @@ class IBTradeImpact:
     is_counter_ib: bool = False  # Trading against IB bias
     structure_flipped: bool = False  # Red to green or green to red
 
+    # NEW: Volume impact
+    ib_has_volume: bool = True
+    volume_penalty_applied: bool = False
+
 
 # =============================================================================
 # IB ANALYZER
@@ -196,6 +237,13 @@ class IBAnalyzer:
     - 5-min bars (3): Phase progression
     - 1-min bars (15): Detailed action
     """
+
+    # Volume thresholds
+    RVOL_SURGING = 2.0
+    RVOL_STRONG = 1.5
+    RVOL_MODERATE = 1.2
+    RVOL_NORMAL = 1.0
+    RVOL_WEAK = 0.8
 
     def __init__(self, config: Optional[Dict] = None):
         """
@@ -280,6 +328,35 @@ class IBAnalyzer:
         if hasattr(candle, 'delta_proxy') and candle.delta_proxy is not None:
             result.cd_total = float(candle.delta_proxy)
 
+        # =====================================================================
+        # NEW: Extract rvol_cum_20 for volume analysis
+        # =====================================================================
+        rvol_cum = 1.0
+        if hasattr(candle, 'rvol_cum_20') and candle.rvol_cum_20 is not None:
+            rvol_cum = float(candle.rvol_cum_20)
+
+        result.ib_rvol_cum = rvol_cum
+
+        # Classify volume support
+        if rvol_cum >= self.RVOL_SURGING:
+            result.ib_volume_support = IBVolumeSupport.SURGING
+            result.ib_volume_surging = True
+        elif rvol_cum >= self.RVOL_STRONG:
+            result.ib_volume_support = IBVolumeSupport.STRONG
+        elif rvol_cum >= self.RVOL_MODERATE:
+            result.ib_volume_support = IBVolumeSupport.MODERATE
+        elif rvol_cum >= self.RVOL_NORMAL:
+            result.ib_volume_support = IBVolumeSupport.NORMAL
+        elif rvol_cum >= self.RVOL_WEAK:
+            result.ib_volume_support = IBVolumeSupport.WEAK
+            result.ib_volume_weak = True
+        else:
+            result.ib_volume_support = IBVolumeSupport.VERY_WEAK
+            result.ib_volume_weak = True
+
+        # Set convenience flags
+        result.ib_has_volume = rvol_cum >= self.RVOL_NORMAL
+
     def _analyze_5m(self, candles: List, result: IBAnalysis) -> None:
         """Analyze 5-min phase progression."""
 
@@ -334,6 +411,44 @@ class IBAnalyzer:
             result.progression = IBProgression.REVERSAL_DOWN
         else:
             result.progression = IBProgression.MIXED
+
+        # =====================================================================
+        # NEW: Get rvol_cum from last 5-min bar if we have it
+        # This gives us a more accurate reading at IB close
+        # =====================================================================
+        if len(candles) >= 3:
+            last_5m = candles[2]  # Last 5-min bar of IB
+            if hasattr(last_5m, 'rvol_cum_20') and last_5m.rvol_cum_20 is not None:
+                rvol_cum = float(last_5m.rvol_cum_20)
+                result.ib_rvol_cum = rvol_cum
+
+                # Re-classify volume support
+                if rvol_cum >= self.RVOL_SURGING:
+                    result.ib_volume_support = IBVolumeSupport.SURGING
+                    result.ib_volume_surging = True
+                    result.ib_volume_weak = False
+                elif rvol_cum >= self.RVOL_STRONG:
+                    result.ib_volume_support = IBVolumeSupport.STRONG
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = False
+                elif rvol_cum >= self.RVOL_MODERATE:
+                    result.ib_volume_support = IBVolumeSupport.MODERATE
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = False
+                elif rvol_cum >= self.RVOL_NORMAL:
+                    result.ib_volume_support = IBVolumeSupport.NORMAL
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = False
+                elif rvol_cum >= self.RVOL_WEAK:
+                    result.ib_volume_support = IBVolumeSupport.WEAK
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = True
+                else:
+                    result.ib_volume_support = IBVolumeSupport.VERY_WEAK
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = True
+
+                result.ib_has_volume = rvol_cum >= self.RVOL_NORMAL
 
     def _analyze_1m(self, candles: List, result: IBAnalysis) -> None:
         """Analyze 1-min detail."""
@@ -395,12 +510,50 @@ class IBAnalyzer:
         else:
             result.cd_progression = CDProgression.CHOPPY
 
+        # =====================================================================
+        # NEW: Get rvol_cum from last 1-min bar for most accurate reading
+        # =====================================================================
+        if candles:
+            last_1m = candles[-1]
+            if hasattr(last_1m, 'rvol_cum_20') and last_1m.rvol_cum_20 is not None:
+                rvol_cum = float(last_1m.rvol_cum_20)
+                result.ib_rvol_cum = rvol_cum
+
+                # Re-classify volume support with most accurate reading
+                if rvol_cum >= self.RVOL_SURGING:
+                    result.ib_volume_support = IBVolumeSupport.SURGING
+                    result.ib_volume_surging = True
+                    result.ib_volume_weak = False
+                elif rvol_cum >= self.RVOL_STRONG:
+                    result.ib_volume_support = IBVolumeSupport.STRONG
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = False
+                elif rvol_cum >= self.RVOL_MODERATE:
+                    result.ib_volume_support = IBVolumeSupport.MODERATE
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = False
+                elif rvol_cum >= self.RVOL_NORMAL:
+                    result.ib_volume_support = IBVolumeSupport.NORMAL
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = False
+                elif rvol_cum >= self.RVOL_WEAK:
+                    result.ib_volume_support = IBVolumeSupport.WEAK
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = True
+                else:
+                    result.ib_volume_support = IBVolumeSupport.VERY_WEAK
+                    result.ib_volume_surging = False
+                    result.ib_volume_weak = True
+
+                result.ib_has_volume = rvol_cum >= self.RVOL_NORMAL
+
     def _classify(self, result: IBAnalysis) -> None:
         """
         Combine all factors into final classification.
         """
         bearish = 0
         bullish = 0
+        volume_contribution = 0  # NEW: Track volume contribution
 
         # -----------------------------------------------------------------
         # Factor 1: Price Change
@@ -471,9 +624,41 @@ class IBAnalyzer:
             else:
                 bullish += 1  # Tried to break, failed = more bullish
 
+        # -----------------------------------------------------------------
+        # NEW: Factor 7: Volume Participation
+        # -----------------------------------------------------------------
+        # Volume AMPLIFIES the directional bias, doesn't create it
+        # Strong volume + direction = stronger conviction
+        # Weak volume = less conviction in any direction
+
+        if result.ib_volume_surging:  # rvol_cum >= 2.0
+            # Surging volume amplifies the direction
+            if bearish > bullish:
+                bearish += 2
+                volume_contribution = 2
+            elif bullish > bearish:
+                bullish += 2
+                volume_contribution = 2
+        elif result.ib_volume_support == IBVolumeSupport.STRONG:  # rvol_cum >= 1.5
+            if bearish > bullish:
+                bearish += 1
+                volume_contribution = 1
+            elif bullish > bearish:
+                bullish += 1
+                volume_contribution = 1
+        elif result.ib_volume_weak:  # rvol_cum < 1.0
+            # Weak volume = less conviction, reduce the leading side
+            if bearish > bullish and bearish >= 2:
+                bearish -= 1
+                volume_contribution = -1
+            elif bullish > bearish and bullish >= 2:
+                bullish -= 1
+                volume_contribution = -1
+
         # Store signals
         result.bearish_signals = bearish
         result.bullish_signals = bullish
+        result.volume_signals = volume_contribution
 
         # -----------------------------------------------------------------
         # Final Classification
@@ -502,9 +687,19 @@ class IBAnalyzer:
             result.bias = IBBias.NEUTRAL
             result.strength = "weak"
 
-        # Confidence
+        # Confidence - penalize if no volume
         if total > 0:
-            result.confidence = (max(bearish, bullish) / total) * 100
+            base_confidence = (max(bearish, bullish) / total) * 100
+
+            # NEW: Volume affects confidence
+            if result.ib_volume_weak:
+                # Weak volume = less confidence in the bias
+                result.confidence = base_confidence * 0.75
+            elif result.ib_volume_surging:
+                # Surging volume = higher confidence
+                result.confidence = min(100, base_confidence * 1.15)
+            else:
+                result.confidence = base_confidence
         else:
             result.confidence = 50.0
 
@@ -530,7 +725,11 @@ class IBAnalyzer:
         Returns:
             IBTradeImpact with multiplier and reason
         """
-        result = IBTradeImpact(ib_bias=ib.bias, ib_strength=ib.strength)
+        result = IBTradeImpact(
+            ib_bias=ib.bias,
+            ib_strength=ib.strength,
+            ib_has_volume=ib.ib_has_volume
+        )
 
         # Check for structure flip
         price_above_open = current_price > session_open
@@ -543,6 +742,8 @@ class IBAnalyzer:
                 result.structure_flipped = True
                 result.quality_multiplier = 0.95
                 result.reason = "Red to green - bearish IB overridden"
+                # Apply volume penalty if needed
+                result = self._apply_volume_penalty(result, ib, "long")
                 return result
 
             # -----------------------------------------------------------------
@@ -607,6 +808,8 @@ class IBAnalyzer:
                 result.structure_flipped = True
                 result.quality_multiplier = 0.95
                 result.reason = "Green to red - bullish IB overridden"
+                # Apply volume penalty if needed
+                result = self._apply_volume_penalty(result, ib, "short")
                 return result
 
             # -----------------------------------------------------------------
@@ -663,6 +866,46 @@ class IBAnalyzer:
                 result.quality_multiplier = 1.03
                 result.reason = "Weak bearish IB"
 
+        # Apply volume adjustment
+        result = self._apply_volume_penalty(result, ib, direction)
+
+        return result
+
+    def _apply_volume_penalty(
+            self,
+            result: IBTradeImpact,
+            ib: IBAnalysis,
+            direction: str
+    ) -> IBTradeImpact:
+        """
+        Apply volume-based penalty/bonus to trade impact.
+
+        NEW: IB without volume participation is less reliable.
+        """
+        if ib.ib_volume_weak:
+            # Weak volume = IB less reliable, apply penalty
+            result.quality_multiplier *= 0.85
+            result.volume_penalty_applied = True
+            result.reason = f"{result.reason} (weak IB volume: {ib.ib_rvol_cum:.2f})"
+
+        elif ib.ib_volume_surging:
+            # Surging volume = IB more reliable
+            # Bonus if trading WITH IB bias, bigger penalty if against
+            if result.is_counter_ib:
+                # Trading against strong-volume IB = extra penalty
+                result.quality_multiplier *= 0.90
+                result.reason = f"{result.reason} (high IB volume supports bias: {ib.ib_rvol_cum:.2f})"
+            else:
+                # Trading with strong-volume IB = bonus
+                result.quality_multiplier *= 1.08
+                result.reason = f"{result.reason} (strong IB volume: {ib.ib_rvol_cum:.2f})"
+
+        elif ib.ib_volume_support == IBVolumeSupport.STRONG:
+            # Strong volume (but not surging)
+            if not result.is_counter_ib:
+                result.quality_multiplier *= 1.04
+                result.reason = f"{result.reason} (good IB volume: {ib.ib_rvol_cum:.2f})"
+
         return result
 
 
@@ -712,7 +955,7 @@ def analyze_ib_from_candles(
 def _aggregate_candles(candles: List):
     """
     Aggregate multiple candles into one.
-    Returns a simple object with OHLC and delta_proxy.
+    Returns a simple object with OHLC, delta_proxy, and rvol_cum_20.
     """
     if not candles:
         return None
@@ -732,5 +975,12 @@ def _aggregate_candles(candles: List):
         c.delta_proxy or 0 for c in candles
         if hasattr(c, 'delta_proxy')
     )
+
+    # NEW: Take rvol_cum_20 from last candle (cumulative value)
+    last_candle = candles[-1]
+    if hasattr(last_candle, 'rvol_cum_20') and last_candle.rvol_cum_20 is not None:
+        result.rvol_cum_20 = last_candle.rvol_cum_20
+    else:
+        result.rvol_cum_20 = 1.0
 
     return result

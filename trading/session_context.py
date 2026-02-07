@@ -33,51 +33,51 @@ class SessionPhase(Enum):
     Each phase has different trading characteristics and optimal strategies.
     """
     # Early Session (in order)
-    INITIAL_BALANCE = "initial_balance"  # First 15 min - OR forming, NO TRADE
-    EARLY_SESSION = "early_session"  # 30-45 min post-open, cautious
-    OPENING = "opening"  # Legacy/standard mode opening
+    INITIAL_BALANCE = "initial_balance"     # First 15 min - OR forming, NO TRADE
+    EARLY_SESSION = "early_session"         # 30-45 min post-open, cautious
+    OPENING = "opening"                     # Legacy/standard mode opening
 
     # Directional Phases
-    TREND = "trend"  # Clear directional move
-    STRONG_TREND = "strong_trend"  # Persistent trend with momentum
-    IB_EXTENSION = "ib_extension"  # Breaking out of Initial Balance
-    BREAKOUT = "breakout"  # Fresh breakout in progress
+    TREND = "trend"                         # Clear directional move
+    STRONG_TREND = "strong_trend"           # Persistent trend with momentum
+    IB_EXTENSION = "ib_extension"           # Breaking out of Initial Balance
+    BREAKOUT = "breakout"                   # Fresh breakout in progress
 
     # Consolidation Phases
-    BALANCE = "balance"  # Range-bound, high overlap
-    ROTATION = "rotation"  # Choppy, frequent direction changes
+    BALANCE = "balance"                     # Range-bound, high overlap
+    ROTATION = "rotation"                   # Choppy, frequent direction changes
 
     # Reversion Phases
-    MEAN_REVERT = "mean_revert"  # Extended, likely to revert
-    FAILED_BREAKOUT = "failed_breakout"  # Breakout failed, reversal setup
+    MEAN_REVERT = "mean_revert"             # Extended, likely to revert
+    FAILED_BREAKOUT = "failed_breakout"     # Breakout failed, reversal setup
 
     # Late Session
-    LATE_SESSION = "late_session"  # Last 60-90 min, different dynamics
-    LATE_EXHAUSTION = "late_exhaustion"  # Extended + late = high reversion odds
-    LATE_TREND = "late_trend"  # Strong trend into close
+    LATE_SESSION = "late_session"           # Last 60-90 min, different dynamics
+    LATE_EXHAUSTION = "late_exhaustion"     # Extended + late = high reversion odds
+    LATE_TREND = "late_trend"               # Strong trend into close
 
     # Unknown/Transition
-    TRANSITION = "transition"  # Between phases
-    UNKNOWN = "unknown"  # Insufficient data
+    TRANSITION = "transition"               # Between phases
+    UNKNOWN = "unknown"                     # Insufficient data
 
 
 class PhaseTradeStyle(Enum):
     """Recommended trading style for each phase"""
-    AGGRESSIVE_BREAKOUT = "aggressive_breakout"  # Chase moves, wide stops
-    PULLBACK_CONTINUATION = "pullback_continuation"  # Wait for pullbacks in trend
-    FADE_EXTREMES = "fade_extremes"  # Fade moves to range edges
-    WAIT = "wait"  # No clear edge, reduce size
-    REVERSION = "reversion"  # Play mean reversion
-    AVOID = "avoid"  # Too choppy/risky
+    AGGRESSIVE_BREAKOUT = "aggressive_breakout"     # Chase moves, wide stops
+    PULLBACK_CONTINUATION = "pullback_continuation" # Wait for pullbacks in trend
+    FADE_EXTREMES = "fade_extremes"                 # Fade moves to range edges
+    WAIT = "wait"                                   # No clear edge, reduce size
+    REVERSION = "reversion"                         # Play mean reversion
+    AVOID = "avoid"                                 # Too choppy/risky
 
 
 class VWAPSlopeBias(Enum):
     """VWAP slope classification"""
-    STRONG_RISING = "strong_rising"  # Aggressive institutional buying
-    RISING = "rising"  # Moderate buying pressure
-    FLAT = "flat"  # Balance / no clear direction
-    FALLING = "falling"  # Moderate selling pressure
-    STRONG_FALLING = "strong_falling"  # Aggressive institutional selling
+    STRONG_RISING = "strong_rising"     # Aggressive institutional buying
+    RISING = "rising"                   # Moderate buying pressure
+    FLAT = "flat"                       # Balance / no clear direction
+    FALLING = "falling"                 # Moderate selling pressure
+    STRONG_FALLING = "strong_falling"   # Aggressive institutional selling
 
 
 class IBOpenZone(Enum):
@@ -85,21 +85,21 @@ class IBOpenZone(Enum):
     Where did the IB candle open relative to EMA39 bands?
     This is a structural signal set at session start.
     """
-    ABOVE_UPPER = "above_upper"  # Gap up above upper band - extended
-    UPPER_TO_EMA = "upper_to_ema"  # Between upper band and EMA - bullish zone
-    AT_EMA = "at_ema"  # Near EMA - neutral/decision point
-    EMA_TO_LOWER = "ema_to_lower"  # Between EMA and lower band - bearish zone
-    BELOW_LOWER = "below_lower"  # Gap down below lower band - extended
-    UNKNOWN = "unknown"  # Not yet determined
+    ABOVE_UPPER = "above_upper"         # Gap up above upper band - extended
+    UPPER_TO_EMA = "upper_to_ema"       # Between upper band and EMA - bullish zone
+    AT_EMA = "at_ema"                   # Near EMA - neutral/decision point
+    EMA_TO_LOWER = "ema_to_lower"       # Between EMA and lower band - bearish zone
+    BELOW_LOWER = "below_lower"         # Gap down below lower band - extended
+    UNKNOWN = "unknown"                 # Not yet determined
 
 
 class IBOpenBias(Enum):
     """Directional bias implied by IB open zone"""
-    STRONG_BULLISH = "strong_bullish"  # Open above upper - favor longs after pullback
-    BULLISH = "bullish"  # Open in upper zone - favor longs
-    NEUTRAL = "neutral"  # Open at EMA - no bias
-    BEARISH = "bearish"  # Open in lower zone - favor shorts
-    STRONG_BEARISH = "strong_bearish"  # Open below lower - favor shorts after bounce
+    STRONG_BULLISH = "strong_bullish"   # Open above upper - favor longs after pullback
+    BULLISH = "bullish"                 # Open in upper zone - favor longs
+    NEUTRAL = "neutral"                 # Open at EMA - no bias
+    BEARISH = "bearish"                 # Open in lower zone - favor shorts
+    STRONG_BEARISH = "strong_bearish"   # Open below lower - favor shorts after bounce
 
 
 # =============================================================================
@@ -115,170 +115,170 @@ class SessionContext:
     # =========================================================================
     # TIME CONTEXT
     # =========================================================================
-    session_date: str = ""  # YYYY-MM-DD
-    current_bar_idx: int = 0  # Current bar index in session
-    minutes_since_open: int = 0  # Minutes since RTH open
-    minutes_to_close: int = 390  # Minutes until RTH close (default 6.5 hrs)
-    bar_timeframe_minutes: int = 15  # Candle timeframe
+    session_date: str = ""                  # YYYY-MM-DD
+    current_bar_idx: int = 0                # Current bar index in session
+    minutes_since_open: int = 0             # Minutes since RTH open
+    minutes_to_close: int = 390             # Minutes until RTH close (default 6.5 hrs)
+    bar_timeframe_minutes: int = 15         # Candle timeframe
 
     # =========================================================================
     # PRICE ANCHORS
     # =========================================================================
-    open_price: float = 0.0  # Session open
-    prior_close: float = 0.0  # Prior day close
-    hod: float = float("-inf")  # High of day
-    lod: float = float("inf")  # Low of day
-    hod_idx: int = -1  # Bar index of HOD
-    lod_idx: int = -1  # Bar index of LOD
-    hod_time: Optional[str] = None  # Time of HOD
-    lod_time: Optional[str] = None  # Time of LOD
+    open_price: float = 0.0                 # Session open
+    prior_close: float = 0.0                # Prior day close
+    hod: float = float("-inf")              # High of day
+    lod: float = float("inf")               # Low of day
+    hod_idx: int = -1                       # Bar index of HOD
+    lod_idx: int = -1                       # Bar index of LOD
+    hod_time: Optional[str] = None          # Time of HOD
+    lod_time: Optional[str] = None          # Time of LOD
 
     # =========================================================================
     # INITIAL BALANCE (IB)
     # =========================================================================
-    ib_minutes: int = 15  # IB period (typically 15 min)
-    ib_high: float = float("-inf")  # Initial Balance High
-    ib_low: float = float("inf")  # Initial Balance Low
-    ib_range: float = 0.0  # IB range
-    ib_mid: float = 0.0  # IB midpoint
-    ib_complete: bool = False  # IB period finished
-    ib_bars: int = 0  # Bars counted in IB
+    ib_minutes: int = 15                    # IB period (typically 15 min)
+    ib_high: float = float("-inf")          # Initial Balance High
+    ib_low: float = float("inf")            # Initial Balance Low
+    ib_range: float = 0.0                   # IB range
+    ib_mid: float = 0.0                     # IB midpoint
+    ib_complete: bool = False               # IB period finished
+    ib_bars : int = 0                      # Bars counted in IB
 
     # IB Extensions
-    ib_extensions_up: int = 0  # Times price closed above IBH
-    ib_extensions_down: int = 0  # Times price closed below IBL
-    current_ib_extension: str = "none"  # "above" | "below" | "none"
-    max_extension_from_ib: float = 0.0  # Max distance from IB (in ATR)
+    ib_extensions_up: int = 0               # Times price closed above IBH
+    ib_extensions_down: int = 0             # Times price closed below IBL
+    current_ib_extension: str = "none"      # "above" | "below" | "none"
+    max_extension_from_ib: float = 0.0      # Max distance from IB (in ATR)
 
     # =========================================================================
     # RANGE & VOLATILITY
     # =========================================================================
-    daily_atr: float = 0.0  # Daily ATR for context
-    session_range: float = 0.0  # Current HOD - LOD
-    range_spent_pct: float = 0.0  # session_range / daily_atr * 100
+    daily_atr: float = 0.0                  # Daily ATR for context
+    session_range: float = 0.0              # Current HOD - LOD
+    range_spent_pct: float = 0.0            # session_range / daily_atr * 100
 
-    avg_bar_range: float = 0.0  # Average bar range this session
-    recent_bar_range: float = 0.0  # Recent N bars avg range
-    range_expansion: bool = False  # Recent range > avg
-    range_contraction: bool = False  # Recent range < avg * 0.7
-    normalized_ib_range: float = 0.0  # IB range / daily_atr
-    projected_day_high_min: float = 0.0
+    avg_bar_range: float = 0.0              # Average bar range this session
+    recent_bar_range: float = 0.0           # Recent N bars avg range
+    range_expansion: bool = False           # Recent range > avg
+    range_contraction: bool = False         # Recent range < avg * 0.7
+    normalized_ib_range: float = 0.0      # IB range / daily_atr
+    projected_day_high_min : float = 0.0
     projected_day_high_max: float = 0.0
-    projected_day_low_min: float = 0.0
-    projected_day_low_max: float = 0.0
+    projected_day_low_min : float = 0.0
+    projected_day_low_max : float = 0.0
     # =========================================================================
     # IMPULSE & MOVEMENT TRACKING
     # =========================================================================
-    impulse_count: int = 0  # Total impulse bars (range > threshold)
-    bull_impulse_count: int = 0  # Bullish impulses
-    bear_impulse_count: int = 0  # Bearish impulses
-    last_impulse_idx: int = -1  # Most recent impulse bar
-    bars_since_impulse: int = 0  # Bars since last impulse
+    impulse_count: int = 0                  # Total impulse bars (range > threshold)
+    bull_impulse_count: int = 0             # Bullish impulses
+    bear_impulse_count: int = 0             # Bearish impulses
+    last_impulse_idx: int = -1              # Most recent impulse bar
+    bars_since_impulse: int = 0             # Bars since last impulse
 
-    strong_impulse_count: int = 0  # Very strong impulses (range > 1.3 ATR)
+    strong_impulse_count: int = 0           # Very strong impulses (range > 1.3 ATR)
 
     # =========================================================================
     # ROTATION & DIRECTION
     # =========================================================================
-    rotation_count: int = 0  # Direction changes
-    current_swing_direction: str = "none"  # "up" | "down" | "none"
-    swing_bars: int = 0  # Bars in current swing
+    rotation_count: int = 0                 # Direction changes
+    current_swing_direction: str = "none"   # "up" | "down" | "none"
+    swing_bars: int = 0                     # Bars in current swing
 
-    consecutive_bull: int = 0  # Consecutive bull bars
-    consecutive_bear: int = 0  # Consecutive bear bars
-    max_consecutive_bull: int = 0  # Max consecutive bull this session
-    max_consecutive_bear: int = 0  # Max consecutive bear this session
+    consecutive_bull: int = 0               # Consecutive bull bars
+    consecutive_bear: int = 0               # Consecutive bear bars
+    max_consecutive_bull: int = 0           # Max consecutive bull this session
+    max_consecutive_bear: int = 0           # Max consecutive bear this session
 
     # =========================================================================
     # TREND MEASUREMENT
     # =========================================================================
-    trend_persistence: float = 0.0  # 0-100, higher = more persistent trend
-    directional_bias: str = "neutral"  # "bullish" | "bearish" | "neutral"
-    bias_strength: float = 0.0  # 0-100
+    trend_persistence: float = 0.0          # 0-100, higher = more persistent trend
+    directional_bias: str = "neutral"       # "bullish" | "bearish" | "neutral"
+    bias_strength: float = 0.0              # 0-100
 
-    net_movement: float = 0.0  # Close - Open for session
-    net_movement_atr: float = 0.0  # Net movement / ATR
+    net_movement: float = 0.0               # Close - Open for session
+    net_movement_atr: float = 0.0           # Net movement / ATR
 
     # =========================================================================
     # BALANCE / OVERLAP MEASUREMENT
     # =========================================================================
-    overlap_lookback: int = 8  # Bars to analyze for overlap
-    balance_score: float = 0.0  # 0-1, higher = more overlapping/balanced
-    recent_balance_score: float = 0.0  # Last N bars balance
+    overlap_lookback: int = 8               # Bars to analyze for overlap
+    balance_score: float = 0.0              # 0-1, higher = more overlapping/balanced
+    recent_balance_score: float = 0.0       # Last N bars balance
 
     # =========================================================================
     # VWAP CONTEXT (Enhanced with Slope)
     # =========================================================================
-    vwap: float = 0.0  # Current VWAP
-    price_vs_vwap: str = "at"  # "above" | "below" | "at"
-    distance_from_vwap_atr: float = 0.0  # Distance from VWAP in ATR
-    vwap_crosses_today: int = 0  # Times price crossed VWAP
-    last_vwap_cross_idx: int = -1  # Last bar that crossed VWAP
+    vwap: float = 0.0                       # Current VWAP
+    price_vs_vwap: str = "at"               # "above" | "below" | "at"
+    distance_from_vwap_atr: float = 0.0     # Distance from VWAP in ATR
+    vwap_crosses_today: int = 0             # Times price crossed VWAP
+    last_vwap_cross_idx: int = -1           # Last bar that crossed VWAP
 
     # VWAP Slope (NEW)
-    vwap_slope: float = 0.0  # Raw slope (VWAP change per bar)
-    vwap_slope_normalized: float = 0.0  # Slope / ATR (cross-symbol comparable)
-    vwap_slope_bias: str = "flat"  # "strong_rising" | "rising" | "flat" | "falling" | "strong_falling"
-    vwap_slope_strength: float = 0.0  # 0-100 (magnitude of slope)
-    vwap_accelerating: bool = False  # Slope increasing in magnitude
-    vwap_decelerating: bool = False  # Slope decreasing (flattening)
+    vwap_slope: float = 0.0                 # Raw slope (VWAP change per bar)
+    vwap_slope_normalized: float = 0.0      # Slope / ATR (cross-symbol comparable)
+    vwap_slope_bias: str = "flat"           # "strong_rising" | "rising" | "flat" | "falling" | "strong_falling"
+    vwap_slope_strength: float = 0.0        # 0-100 (magnitude of slope)
+    vwap_accelerating: bool = False         # Slope increasing in magnitude
+    vwap_decelerating: bool = False         # Slope decreasing (flattening)
 
     # VWAP Alignment Flags (NEW)
-    vwap_trend_aligned: bool = False  # VWAP slope matches directional_bias
-    vwap_supports_long: bool = True  # VWAP conditions allow longs
-    vwap_supports_short: bool = True  # VWAP conditions allow shorts
-    vwap_quality_mult_long: float = 1.0  # Quality multiplier for longs
-    vwap_quality_mult_short: float = 1.0  # Quality multiplier for shorts
+    vwap_trend_aligned: bool = False        # VWAP slope matches directional_bias
+    vwap_supports_long: bool = True         # VWAP conditions allow longs
+    vwap_supports_short: bool = True        # VWAP conditions allow shorts
+    vwap_quality_mult_long: float = 1.0     # Quality multiplier for longs
+    vwap_quality_mult_short: float = 1.0    # Quality multiplier for shorts
 
     # =========================================================================
     # IB OPEN ZONE ANALYSIS (Structural Bias from Session Open)
     # =========================================================================
     # Where did the IB candle open relative to EMA39 bands?
-    ib_open_price: float = 0.0  # IB candle open price
-    ib_open_ema39: float = 0.0  # EMA39 value at IB open
-    ib_open_upper_band: float = 0.0  # Upper band at IB open
-    ib_open_lower_band: float = 0.0  # Lower band at IB open
+    ib_open_price: float = 0.0              # IB candle open price
+    ib_open_ema39: float = 0.0              # EMA39 value at IB open
+    ib_open_upper_band: float = 0.0         # Upper band at IB open
+    ib_open_lower_band: float = 0.0         # Lower band at IB open
 
     # Zone classification
-    ib_open_zone: str = "unknown"  # IBOpenZone value
-    ib_open_zone_bias: str = "neutral"  # IBOpenBias value
-    ib_open_distance_to_ema: float = 0.0  # Distance from open to EMA (in ATR)
+    ib_open_zone: str = "unknown"           # IBOpenZone value
+    ib_open_zone_bias: str = "neutral"      # IBOpenBias value
+    ib_open_distance_to_ema: float = 0.0    # Distance from open to EMA (in ATR)
 
     # Gap analysis
-    ib_open_gap_from_prior: float = 0.0  # Gap from prior close (in ATR)
-    ib_open_is_gap_up: bool = False  # True if gapped up
-    ib_open_is_gap_down: bool = False  # True if gapped down
-    ib_open_is_true_gap: bool = False  # Gap outside prior day range
+    ib_open_gap_from_prior: float = 0.0     # Gap from prior close (in ATR)
+    ib_open_is_gap_up: bool = False         # True if gapped up
+    ib_open_is_gap_down: bool = False       # True if gapped down
+    ib_open_is_true_gap: bool = False       # Gap outside prior day range
 
     # Trade filtering based on IB open zone
-    ib_open_favors_long: bool = True  # IB open zone favors longs
-    ib_open_favors_short: bool = True  # IB open zone favors shorts
+    ib_open_favors_long: bool = True        # IB open zone favors longs
+    ib_open_favors_short: bool = True       # IB open zone favors shorts
     ib_open_quality_mult_long: float = 1.0  # Quality multiplier for longs
-    ib_open_quality_mult_short: float = 1.0  # Quality multiplier for shorts
+    ib_open_quality_mult_short: float = 1.0 # Quality multiplier for shorts
 
     # Combined structural bias (IB open + VWAP slope)
-    structure_supports_long: bool = True  # Combined: IB open + VWAP
-    structure_supports_short: bool = True  # Combined: IB open + VWAP
+    structure_supports_long: bool = True    # Combined: IB open + VWAP
+    structure_supports_short: bool = True   # Combined: IB open + VWAP
     structure_quality_mult_long: float = 1.0  # Combined quality mult
-    structure_quality_mult_short: float = 1.0  # Combined quality mult
+    structure_quality_mult_short: float = 1.0 # Combined quality mult
 
     # =========================================================================
     # BREAKOUT TRACKING
     # =========================================================================
-    breakout_active: bool = False  # Currently in breakout mode
-    breakout_direction: str = "none"  # "up" | "down" | "none"
-    breakout_bar_idx: int = -1  # Bar where breakout started
-    breakout_level: float = 0.0  # Level that was broken
-    failed_breakouts_up: int = 0  # Failed upside breakouts today
-    failed_breakouts_down: int = 0  # Failed downside breakouts today
+    breakout_active: bool = False           # Currently in breakout mode
+    breakout_direction: str = "none"        # "up" | "down" | "none"
+    breakout_bar_idx: int = -1              # Bar where breakout started
+    breakout_level: float = 0.0             # Level that was broken
+    failed_breakouts_up: int = 0            # Failed upside breakouts today
+    failed_breakouts_down: int = 0          # Failed downside breakouts today
 
     # =========================================================================
     # SESSION PHASE
     # =========================================================================
     phase: SessionPhase = SessionPhase.UNKNOWN
-    phase_confidence: float = 0.0  # 0-100
+    phase_confidence: float = 0.0           # 0-100
     recommended_style: PhaseTradeStyle = PhaseTradeStyle.WAIT
-    phase_notes: str = ""  # Explanation
+    phase_notes: str = ""                   # Explanation
 
     def __str__(self) -> str:
         vwap_str = f"VWAP:{self.vwap_slope_bias}({self.vwap_slope_strength:.0f}%)"
@@ -293,37 +293,26 @@ class SessionContext:
         """Write log-friendly session context to notes list"""
         p = f"{prefix}[SESSION] " if prefix else "[SESSION] "
 
-        notes.append(
-            f"{p}phase={self.phase.value} confidence={self.phase_confidence:.0f} style={self.recommended_style.value}")
-        notes.append(
-            f"{p}bar_idx={self.current_bar_idx} mins_open={self.minutes_since_open} mins_close={self.minutes_to_close}")
+        notes.append(f"{p}phase={self.phase.value} confidence={self.phase_confidence:.0f} style={self.recommended_style.value}")
+        notes.append(f"{p}bar_idx={self.current_bar_idx} mins_open={self.minutes_since_open} mins_close={self.minutes_to_close}")
 
-        notes.append(
-            f"{p}[ANCHORS] open={self.open_price:.2f} hod={self.hod:.2f}@{self.hod_idx} lod={self.lod:.2f}@{self.lod_idx}")
+        notes.append(f"{p}[ANCHORS] open={self.open_price:.2f} hod={self.hod:.2f}@{self.hod_idx} lod={self.lod:.2f}@{self.lod_idx}")
 
         if self.ib_complete:
-            notes.append(
-                f"{p}[IB] high={self.ib_high:.2f} low={self.ib_low:.2f} range={self.ib_range:.2f} ext_up={self.ib_extensions_up} ext_down={self.ib_extensions_down}")
+            notes.append(f"{p}[IB] high={self.ib_high:.2f} low={self.ib_low:.2f} range={self.ib_range:.2f} ext_up={self.ib_extensions_up} ext_down={self.ib_extensions_down}")
         else:
             notes.append(f"{p}[IB] forming... high={self.ib_high:.2f} low={self.ib_low:.2f}")
 
-        notes.append(
-            f"{p}[RANGE] session={self.session_range:.2f} spent_pct={self.range_spent_pct:.1f}% daily_atr={self.daily_atr:.2f}")
-        notes.append(
-            f"{p}[IMPULSE] total={self.impulse_count} bull={self.bull_impulse_count} bear={self.bear_impulse_count} since_last={self.bars_since_impulse}")
-        notes.append(
-            f"{p}[ROTATION] count={self.rotation_count} swing={self.current_swing_direction} swing_bars={self.swing_bars}")
-        notes.append(
-            f"{p}[TREND] persistence={self.trend_persistence:.1f} bias={self.directional_bias} strength={self.bias_strength:.1f}")
+        notes.append(f"{p}[RANGE] session={self.session_range:.2f} spent_pct={self.range_spent_pct:.1f}% daily_atr={self.daily_atr:.2f}")
+        notes.append(f"{p}[IMPULSE] total={self.impulse_count} bull={self.bull_impulse_count} bear={self.bear_impulse_count} since_last={self.bars_since_impulse}")
+        notes.append(f"{p}[ROTATION] count={self.rotation_count} swing={self.current_swing_direction} swing_bars={self.swing_bars}")
+        notes.append(f"{p}[TREND] persistence={self.trend_persistence:.1f} bias={self.directional_bias} strength={self.bias_strength:.1f}")
         notes.append(f"{p}[BALANCE] score={self.balance_score:.2f} recent={self.recent_balance_score:.2f}")
 
         # Enhanced VWAP logging
-        notes.append(
-            f"{p}[VWAP] price={self.vwap:.2f} price_vs={self.price_vs_vwap} dist_atr={self.distance_from_vwap_atr:.2f} crosses={self.vwap_crosses_today}")
-        notes.append(
-            f"{p}[VWAP_SLOPE] bias={self.vwap_slope_bias} strength={self.vwap_slope_strength:.1f} norm={self.vwap_slope_normalized:.4f} accel={self.vwap_accelerating} decel={self.vwap_decelerating}")
-        notes.append(
-            f"{p}[VWAP_FILTER] trend_aligned={self.vwap_trend_aligned} long_ok={self.vwap_supports_long}(x{self.vwap_quality_mult_long:.2f}) short_ok={self.vwap_supports_short}(x{self.vwap_quality_mult_short:.2f})")
+        notes.append(f"{p}[VWAP] price={self.vwap:.2f} price_vs={self.price_vs_vwap} dist_atr={self.distance_from_vwap_atr:.2f} crosses={self.vwap_crosses_today}")
+        notes.append(f"{p}[VWAP_SLOPE] bias={self.vwap_slope_bias} strength={self.vwap_slope_strength:.1f} norm={self.vwap_slope_normalized:.4f} accel={self.vwap_accelerating} decel={self.vwap_decelerating}")
+        notes.append(f"{p}[VWAP_FILTER] trend_aligned={self.vwap_trend_aligned} long_ok={self.vwap_supports_long}(x{self.vwap_quality_mult_long:.2f}) short_ok={self.vwap_supports_short}(x{self.vwap_quality_mult_short:.2f})")
 
         # IB Open Zone logging
         if self.ib_open_zone != "unknown":
@@ -332,18 +321,14 @@ class SessionContext:
                 gap_str = f" GAP_UP({self.ib_open_gap_from_prior:.2f}ATR)"
             elif self.ib_open_is_gap_down:
                 gap_str = f" GAP_DOWN({self.ib_open_gap_from_prior:.2f}ATR)"
-            notes.append(
-                f"{p}[IB_OPEN] zone={self.ib_open_zone} bias={self.ib_open_zone_bias} dist_ema={self.ib_open_distance_to_ema:.2f}ATR{gap_str}")
-            notes.append(
-                f"{p}[IB_OPEN_FILTER] long_ok={self.ib_open_favors_long}(x{self.ib_open_quality_mult_long:.2f}) short_ok={self.ib_open_favors_short}(x{self.ib_open_quality_mult_short:.2f})")
+            notes.append(f"{p}[IB_OPEN] zone={self.ib_open_zone} bias={self.ib_open_zone_bias} dist_ema={self.ib_open_distance_to_ema:.2f}ATR{gap_str}")
+            notes.append(f"{p}[IB_OPEN_FILTER] long_ok={self.ib_open_favors_long}(x{self.ib_open_quality_mult_long:.2f}) short_ok={self.ib_open_favors_short}(x{self.ib_open_quality_mult_short:.2f})")
 
         # Combined structural filter
-        notes.append(
-            f"{p}[STRUCTURE] long_ok={self.structure_supports_long}(x{self.structure_quality_mult_long:.2f}) short_ok={self.structure_supports_short}(x{self.structure_quality_mult_short:.2f})")
+        notes.append(f"{p}[STRUCTURE] long_ok={self.structure_supports_long}(x{self.structure_quality_mult_long:.2f}) short_ok={self.structure_supports_short}(x{self.structure_quality_mult_short:.2f})")
 
         if self.breakout_active:
-            notes.append(
-                f"{p}[BREAKOUT] active={self.breakout_direction} level={self.breakout_level:.2f} bar={self.breakout_bar_idx}")
+            notes.append(f"{p}[BREAKOUT] active={self.breakout_direction} level={self.breakout_level:.2f} bar={self.breakout_bar_idx}")
 
         if self.phase_notes:
             notes.append(f"{p}[NOTES] {self.phase_notes}")
@@ -430,8 +415,7 @@ class SessionContext:
     def to_one_liner(self) -> str:
         """Compact single-line summary"""
         ib_status = f"IB:{self.ib_low:.0f}-{self.ib_high:.0f}" if self.ib_complete else "IB:forming"
-        vwap_emoji = {"strong_rising": "⬆️⬆️", "rising": "⬆️", "flat": "➡️", "falling": "⬇️",
-                      "strong_falling": "⬇️⬇️"}.get(self.vwap_slope_bias, "")
+        vwap_emoji = {"strong_rising": "⬆️⬆️", "rising": "⬆️", "flat": "➡️", "falling": "⬇️", "strong_falling": "⬇️⬇️"}.get(self.vwap_slope_bias, "")
         return (f"PHASE={self.phase.value} | "
                 f"{ib_status} | "
                 f"RNG={self.range_spent_pct:.0f}%ATR | "
@@ -449,61 +433,61 @@ class SessionContext:
 class VWAPSlopeConfig:
     """Configuration for VWAP slope calculation and filtering"""
     # Slope calculation
-    lookback_bars: int = 5  # Bars to use for slope calculation
+    lookback_bars: int = 5                  # Bars to use for slope calculation
 
     # Thresholds (as fraction of ATR per bar)
-    slope_threshold: float = 0.015  # Below this = flat
-    strong_slope_threshold: float = 0.035  # Above this = strong
+    slope_threshold: float = 0.015          # Below this = flat
+    strong_slope_threshold: float = 0.035   # Above this = strong
 
     # Acceleration detection
-    acceleration_lookback: int = 3  # Bars to check for acceleration
+    acceleration_lookback: int = 3          # Bars to check for acceleration
 
     # Trade filtering thresholds
-    block_strong_counter: bool = True  # Hard block longs on strong falling (& vice versa)
-    block_counter_below_vwap: bool = True  # Block longs when falling + price below
+    block_strong_counter: bool = True       # Hard block longs on strong falling (& vice versa)
+    block_counter_below_vwap: bool = True   # Block longs when falling + price below
 
     # Quality adjustments
-    aligned_quality_boost: float = 1.10  # Boost when VWAP confirms direction
-    counter_quality_penalty: float = 0.85  # Penalty for trading against VWAP
-    strong_counter_penalty: float = 0.70  # Stronger penalty for strong counter
-    decel_counter_allowance: float = 0.95  # Allow counter when decelerating (minor penalty)
+    aligned_quality_boost: float = 1.10     # Boost when VWAP confirms direction
+    counter_quality_penalty: float = 0.85   # Penalty for trading against VWAP
+    strong_counter_penalty: float = 0.70    # Stronger penalty for strong counter
+    decel_counter_allowance: float = 0.95   # Allow counter when decelerating (minor penalty)
 
     # Early session handling
-    early_session_minutes: int = 30  # VWAP slope less reliable before this
-    early_session_weight: float = 0.5  # Reduce slope influence in early session
+    early_session_minutes: int = 30         # VWAP slope less reliable before this
+    early_session_weight: float = 0.5       # Reduce slope influence in early session
 
 
 @dataclass
 class IBOpenZoneConfig:
     """Configuration for IB open zone analysis and filtering"""
     # EMA band calculation (multiplier of ATR)
-    ema_band_multiplier: float = 1.5  # Upper/lower band = EMA +/- (ATR * this)
+    ema_band_multiplier: float = 1.5        # Upper/lower band = EMA +/- (ATR * this)
 
     # Zone thresholds
-    at_ema_tolerance: float = 0.3  # Within this ATR = "at EMA"
+    at_ema_tolerance: float = 0.3           # Within this ATR = "at EMA"
 
     # Gap thresholds
-    gap_threshold: float = 0.3  # Gap > this ATR = significant gap
-    true_gap_threshold: float = 0.5  # Gap outside prior range threshold
+    gap_threshold: float = 0.3              # Gap > this ATR = significant gap
+    true_gap_threshold: float = 0.5         # Gap outside prior range threshold
 
     # Trade filtering based on IB open zone
     # When opening below lower band:
-    below_lower_block_longs: bool = False  # Hard block longs (False = penalty only)
+    below_lower_block_longs: bool = False   # Hard block longs (False = penalty only)
     below_lower_long_penalty: float = 0.70  # Quality multiplier for longs
-    below_lower_short_boost: float = 1.15  # Quality multiplier for shorts
+    below_lower_short_boost: float = 1.15   # Quality multiplier for shorts
 
     # When opening in lower zone (EMA to lower band):
-    lower_zone_long_penalty: float = 0.85  # Quality multiplier for longs
-    lower_zone_short_boost: float = 1.10  # Quality multiplier for shorts
+    lower_zone_long_penalty: float = 0.85   # Quality multiplier for longs
+    lower_zone_short_boost: float = 1.10    # Quality multiplier for shorts
 
     # When opening above upper band:
     above_upper_block_shorts: bool = False  # Hard block shorts (False = penalty only)
-    above_upper_short_penalty: float = 0.70  # Quality multiplier for shorts
-    above_upper_long_boost: float = 1.15  # Quality multiplier for longs
+    above_upper_short_penalty: float = 0.70 # Quality multiplier for shorts
+    above_upper_long_boost: float = 1.15    # Quality multiplier for longs
 
     # When opening in upper zone (upper band to EMA):
     upper_zone_short_penalty: float = 0.85  # Quality multiplier for shorts
-    upper_zone_long_boost: float = 1.10  # Quality multiplier for longs
+    upper_zone_long_boost: float = 1.10     # Quality multiplier for longs
 
     # Reversal allowance when extended
     allow_reversal_when_extended: bool = True
@@ -518,35 +502,35 @@ class IBOpenZoneConfig:
 class SessionConfig:
     """Configuration for session context building"""
     # Time settings (in minutes from RTH open)
-    ib_period_minutes: int = 60  # Initial Balance period
-    early_session_minutes: int = 45  # Early session ends at this point
-    late_session_minutes: int = 90  # Late session starts this many mins before close
-    rth_duration_minutes: int = 390  # Regular trading hours (6.5 hours)
+    ib_period_minutes: int = 60             # Initial Balance period
+    early_session_minutes: int = 45         # Early session ends at this point
+    late_session_minutes: int = 90          # Late session starts this many mins before close
+    rth_duration_minutes: int = 390         # Regular trading hours (6.5 hours)
 
     # Impulse thresholds (range vs ATR)
-    impulse_threshold: float = 1.0  # range_vs_atr >= this = impulse
-    strong_impulse_threshold: float = 1.3  # Strong impulse
-    weak_bar_threshold: float = 0.5  # Weak/narrow bar
+    impulse_threshold: float = 1.0          # range_vs_atr >= this = impulse
+    strong_impulse_threshold: float = 1.3   # Strong impulse
+    weak_bar_threshold: float = 0.5         # Weak/narrow bar
 
     # Balance/overlap
-    overlap_lookback: int = 8  # Bars for overlap calculation
-    balance_threshold: float = 0.55  # Balance score >= this = balanced
-    chop_rotation_threshold: int = 4  # Rotations >= this = choppy
+    overlap_lookback: int = 8               # Bars for overlap calculation
+    balance_threshold: float = 0.55         # Balance score >= this = balanced
+    chop_rotation_threshold: int = 4        # Rotations >= this = choppy
 
     # Trend
-    trend_impulse_min: int = 3  # Min impulses for trend phase
+    trend_impulse_min: int = 3              # Min impulses for trend phase
     trend_persistence_threshold: float = 60  # Persistence >= this = trend
 
     # Extension thresholds
-    extended_atr_threshold: float = 1.5  # Range spent >= this = extended
+    extended_atr_threshold: float = 1.5     # Range spent >= this = extended
     exhaustion_atr_threshold: float = 1.25  # Near exhaustion level
 
     # Breakout
-    breakout_hold_bars: int = 3  # Bars to confirm breakout
-    failed_breakout_bars: int = 2  # Bars back inside = failed
+    breakout_hold_bars: int = 3             # Bars to confirm breakout
+    failed_breakout_bars: int = 2           # Bars back inside = failed
 
     # ORB (Opening Range Breakout) mode
-    orb_mode: bool = False  # If True, IB = opening bar only
+    orb_mode: bool = False                  # If True, IB = opening bar only
 
     # IB Trading controls (NEW)
     allow_ib_trades: bool = True  # Enable/disable IB trades
@@ -634,8 +618,8 @@ class SessionContextBuilder:
                ema39: float,
                ema39_upper: float,
                ema39_lower: float,
-               prior_high: float,
-               prior_low: float) -> SessionContext:
+               prior_high: float ,
+               prior_low: float ) -> SessionContext:
         """
         Update session context with new candle.
 
@@ -882,12 +866,12 @@ class SessionContextBuilder:
         return ctx
 
     def update_projected_day_range(self, ctx: SessionContext,
-                                   F: float = 0.4,  # ~2.5× target floor
-                                   k_min: int = 2,
-                                   k_max: int = 3,
-                                   atr_floor_mult: float = 1.3,
-                                   buffer_mode: Literal["ib_frac", "none"] = "ib_frac",
-                                   ib_buffer_frac: float = 0.02):
+                              F: float = 0.4,  # ~2.5× target floor
+                              k_min: int = 2,
+                              k_max: int = 3,
+                              atr_floor_mult: float = 1.3,
+                              buffer_mode: Literal["ib_frac","none"] = "ib_frac",
+                              ib_buffer_frac: float = 0.02):
 
         """
             Calculate both projected high and low ranges in one call.
@@ -901,8 +885,8 @@ class SessionContextBuilder:
         low_of_day = ctx.lod
         high_of_day = ctx.hod
         daily_atr = ctx.daily_atr
-        ib_candle_high = ctx.ib_high
-        ib_candle_low = ctx.ib_low
+        ib_candle_high =  ctx.ib_high
+        ib_candle_low=  ctx.ib_low
         ib_r = max(ib_candle_high - ib_candle_low, 0.0)
         if daily_atr <= 0 or ib_r <= 0:
             return
@@ -989,13 +973,13 @@ class SessionContextBuilder:
 
             # Accelerating: magnitude increasing consistently
             ctx.vwap_accelerating = all(
-                abs(recent[i + 1]) > abs(recent[i]) * 1.05  # 5% threshold
+                abs(recent[i+1]) > abs(recent[i]) * 1.05  # 5% threshold
                 for i in range(len(recent) - 1)
             )
 
             # Decelerating: magnitude decreasing consistently
             ctx.vwap_decelerating = all(
-                abs(recent[i + 1]) < abs(recent[i]) * 0.95  # 5% threshold
+                abs(recent[i+1]) < abs(recent[i]) * 0.95  # 5% threshold
                 for i in range(len(recent) - 1)
             )
         else:
@@ -1116,9 +1100,9 @@ class SessionContextBuilder:
         self._apply_combined_structure_filter(ctx)
 
     def _calculate_ib_open_zone(self, ctx: SessionContext, candle,
-                                ema39: float, ema39_upper: float,
-                                ema39_lower: float,
-                                prior_high: float, prior_low: float) -> None:
+                                 ema39: float, ema39_upper: float,
+                                 ema39_lower: float,
+                                 prior_high: float, prior_low: float) -> None:
         """
         Calculate IB open zone relative to EMA39 bands.
         Called on first bar only.
@@ -1274,9 +1258,9 @@ class SessionContextBuilder:
 
         # Combined quality: multiply (capped at reasonable bounds)
         ctx.structure_quality_mult_long = max(0.0, min(1.5,
-                                                       ctx.vwap_quality_mult_long * ctx.ib_open_quality_mult_long))
+            ctx.vwap_quality_mult_long * ctx.ib_open_quality_mult_long))
         ctx.structure_quality_mult_short = max(0.0, min(1.5,
-                                                        ctx.vwap_quality_mult_short * ctx.ib_open_quality_mult_short))
+            ctx.vwap_quality_mult_short * ctx.ib_open_quality_mult_short))
 
         # If one is blocking (0.0), the combined should also block
         if ctx.vwap_quality_mult_long == 0.0 or ctx.ib_open_quality_mult_long == 0.0:
@@ -1333,7 +1317,7 @@ class SessionContextBuilder:
         total = len(window)
 
         closes = [c.close for c in window]
-        net_up = sum(1 for i in range(1, len(closes)) if closes[i] > closes[i - 1])
+        net_up = sum(1 for i in range(1, len(closes)) if closes[i] > closes[i-1])
 
         max_dir = max(bull_bars, bear_bars)
         persistence = (max_dir / total) * 100 if total > 0 else 0
@@ -1630,14 +1614,14 @@ class SessionContextBuilder:
 @dataclass
 class PhaseAdjustment:
     """Adjustments to trading signals based on session phase and VWAP"""
-    quality_multiplier: float = 1.0  # Multiply setup quality by this
-    require_confirmation: bool = False  # Require extra confirmation
-    prefer_direction: str = "none"  # "long" | "short" | "none"
-    avoid_direction: str = "none"  # "long" | "short" | "none"
-    stop_multiplier: float = 1.0  # Adjust stop distance
-    entry_aggressiveness: str = "normal"  # "aggressive" | "normal" | "conservative"
-    max_position_size: float = 1.0  # Position size multiplier
-    vwap_adjusted: bool = False  # Was adjustment modified by VWAP?
+    quality_multiplier: float = 1.0         # Multiply setup quality by this
+    require_confirmation: bool = False       # Require extra confirmation
+    prefer_direction: str = "none"           # "long" | "short" | "none"
+    avoid_direction: str = "none"            # "long" | "short" | "none"
+    stop_multiplier: float = 1.0            # Adjust stop distance
+    entry_aggressiveness: str = "normal"    # "aggressive" | "normal" | "conservative"
+    max_position_size: float = 1.0          # Position size multiplier
+    vwap_adjusted: bool = False             # Was adjustment modified by VWAP?
     notes: str = ""
 
 
@@ -1701,8 +1685,8 @@ def get_phase_adjustment(ctx: SessionContext) -> PhaseAdjustment:
 
         # Check for VWAP divergence
         vwap_diverging = (
-                (ctx.directional_bias == "bullish" and ctx.vwap_slope_bias in ["falling", "strong_falling"]) or
-                (ctx.directional_bias == "bearish" and ctx.vwap_slope_bias in ["rising", "strong_rising"])
+            (ctx.directional_bias == "bullish" and ctx.vwap_slope_bias in ["falling", "strong_falling"]) or
+            (ctx.directional_bias == "bearish" and ctx.vwap_slope_bias in ["rising", "strong_rising"])
         )
 
         if vwap_diverging:
@@ -1730,8 +1714,8 @@ def get_phase_adjustment(ctx: SessionContext) -> PhaseAdjustment:
 
         # Check VWAP alignment with breakout direction
         vwap_confirms = (
-                (prefer == "long" and ctx.vwap_slope_bias in ["rising", "strong_rising"]) or
-                (prefer == "short" and ctx.vwap_slope_bias in ["falling", "strong_falling"])
+            (prefer == "long" and ctx.vwap_slope_bias in ["rising", "strong_rising"]) or
+            (prefer == "short" and ctx.vwap_slope_bias in ["falling", "strong_falling"])
         )
 
         quality_mult = 1.25 if vwap_confirms else 1.1
@@ -1943,7 +1927,7 @@ class StructureTradeFilter:
 
 
 def check_structure_allows_trade(ctx: SessionContext, direction: str,
-                                 setup_type: str = "continuation") -> StructureTradeFilter:
+                                  setup_type: str = "continuation") -> StructureTradeFilter:
     """
     Check if combined structure (VWAP slope + IB open zone) allows a trade.
 

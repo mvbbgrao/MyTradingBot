@@ -1,38 +1,27 @@
 """
-Trade Gate Module (Stateless Version)
+trade_gate.py
 
-Integrates CD Gate, IB Analysis with TradeDecision for final execution check.
+Drop-in Trade Gate Module (Stateless) — ROBUST VERSION
+- Public APIs unchanged:
+  - TradeGate.should_execute / should_execute_long / should_execute_short
+  - check_trade_gate / check_long_gate / check_short_gate
+  - TradeGateKeeper
+  - TradeGateResult fields + TradeGateResult.write_to()
 
-Key Design:
-- TradeGate is STATELESS
-- CDState and IBAnalysis passed to methods, not constructor
-- Easy to test, flexible to use
-
-Usage:
-    from trade_gate import TradeGate, TradeGateResult
-
-    # Get current state
-    cd_state = cd_tracker.get_state()
-
-    # Check gate
-    result = TradeGate.should_execute(
-        trade_decision=td,
-        cd_state=cd_state,
-        ib_analysis=ib,
-        current_price=595.00,
-        session_open=598.00
-    )
-
-    if result.execute:
-        # Execute trade
+Key robustness upgrades (internal-only):
+1) Multiplier clamping (prevents extreme compounding)
+2) Final quality computed via bounded additive "points" (prevents cliff effects)
+3) MMR warning uses soft bump; compound MMR+no_flow uses stricter bump
+4) RR minimum becomes setup-aware (no signature changes)
+5) OFS hard blocks become "two-factor" using low confidence as a safety catch
 """
 
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Optional, Tuple, Dict, Any
 from enum import Enum
 
-# Import dependencies
+# Import dependencies (as in your original module)
 from trading.cum_delta_tracker import CDGate, CDGateResult, CDState, CDSlopeBias
 from trading.ib_analyzer import IBAnalyzer, IBAnalysis, IBBias, IBTradeImpact
 
@@ -347,7 +336,6 @@ class TradeGate:
     ) -> Tuple[bool, float, str, bool, bool]:
         if ofs_score is None and ofs_decision is None:
             return True, 1.0, "No OFS data", True, False
-
         mult = 1.0
         reasons: List[str] = []
         flow_aligned = True
@@ -415,7 +403,7 @@ class TradeGate:
 
                 if etf_long_weak:
                     if stock_long_strong:
-                        mult *= 0.92
+                        mult *= 0.90
                         reasons.append(f"weak ETF long ({ofs_score.long_score:.0f}) but stock OK ({stock_long_score:.0f})")
                     else:
                         if stock_long_score < 35 and low_conf_for_hard:
@@ -643,9 +631,7 @@ class TradeGate:
                     if stock_flow_energy < 0.75* energy:
                         hard_block = True
                         hard_block_reason = (
-                            f"Stock in CHOP_RISK with Flow energy {stock_flow_energy:.0f} << ETF {energy:.0f} "
-                        )
-
+                            f"Stock in CHOP_RISK with Flow energy {stock_flow_energy:.0f} << ETF {energy:.0f} ")
 
             # Stock exhaustion
             if stock_exhaustion is not None and float(stock_exhaustion or 0) > 25:

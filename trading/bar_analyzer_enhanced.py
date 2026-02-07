@@ -1705,17 +1705,17 @@ class BarAnalyzer:
                                 reason = f"In consolidation - wait for low edge {trigger_price:.2f}"
                             else:
                                 signal = EntrySignal.WAIT_SHORT
-                                trigger_price = range_low
+                                trigger_price =  range_low
                                 reason = f"In consolidation - wait for high edge {trigger_price:.2f}"
                             entry_now = False
-                            setup_quality = max(0, round(setup_quality * 0.90))
+                            setup_quality = max(0, round(setup_quality*0.90))
                         else:
                             allowed_edge_fade = True
                             if opposing_bias:
-                                setup_quality = max(0, round(setup_quality * 0.90))
+                                setup_quality = max(0, setup_quality - 10)
                                 reason = f"Edge fade allowed (bias={consolidation.breakout_direction_bias})"
                             else:
-                                setup_quality = max(0, round(setup_quality * 0.95))
+                                setup_quality = max(0, setup_quality - 5)
 
                     if not allowed_edge_fade and entry_now and signal in [EntrySignal.ENTER_LONG,
                                                                           EntrySignal.ENTER_SHORT]:
@@ -1734,7 +1734,7 @@ class BarAnalyzer:
                                     trigger_price = consolidation.downside_trigger
                                     reason = f"In consolidation (neutral bias, no confirm) - wait for {trigger_price:.2f}"
                                 entry_now = False
-                                setup_quality = max(0, round(setup_quality * 0.80))
+                                setup_quality = max(0, setup_quality - 20)
 
                         elif opposing_bias:
                             signal = EntrySignal.NO_TRADE
@@ -1755,7 +1755,7 @@ class BarAnalyzer:
                                 trigger_price = consolidation.downside_trigger
                                 reason = f"In consolidation (low volume) - wait for {trigger_price:.2f}"
                             entry_now = False
-                            setup_quality = max(0, round(setup_quality * 0.85))
+                            setup_quality = max(0, setup_quality - 15)
 
         # 13. SUPPRESS signals when exhausted (avoid chasing)
         if entry_now and exhaustion_analysis and exhaustion_analysis.is_exhausted:

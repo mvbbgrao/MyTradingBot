@@ -2704,11 +2704,11 @@ class IntegratedAnalyzer:
 
         # Rule 2: 5-min candle EMA20 hard block (candle.ema20 attribute)
         candle_ema20 = getattr(candles[-1], 'ema20', None)
-        if candle_ema20 is not None and current_close < candle_ema20 and current_close < ema39 and self.bar_timeframe_minutes == 5:
-            ema20_blocks_long = True
-            ema20_block_reasons.append(f"candle_ema20={candle_ema20:.2f}")
-            structure_allows_long = False
-            reasoning_chain.append(f"EMA20 HARD BLOCK: Price {current_close:.2f} < 5min EMA20 {candle_ema20:.2f}")
+        # if candle_ema20 is not None and current_close < candle_ema20 and current_close < ema39 and self.bar_timeframe_minutes == 5:
+        #     ema20_blocks_long = True
+        #     ema20_block_reasons.append(f"candle_ema20={candle_ema20:.2f}")
+        #     structure_allows_long = False
+        #     reasoning_chain.append(f"EMA20 HARD BLOCK: Price {current_close:.2f} < 5min EMA20 {candle_ema20:.2f}")
 
         # 7. DETERMINE FINAL SIGNAL
         execute_now = False
@@ -3418,6 +3418,7 @@ def analyze_integrated(
         setup=bar_result.setup,
         setup_quality=bar_result.setup_quality,
         adjusted_quality=session_result.adjusted_quality,
+        normalized_ib_range=session_ctx.normalized_ib_range if session_ctx else None,
         trend=bar_result.trend,
         bar_type=bar_result.bar_type,
         is_extended=bar_result.is_extended,

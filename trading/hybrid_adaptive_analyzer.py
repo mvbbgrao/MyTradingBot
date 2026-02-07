@@ -346,10 +346,10 @@ class HybridAdaptiveAnalyzer:
         return list(candles[-lookback:])
 
     def get_pattern_candles(
-            self,
-            pattern_tf: int,
-            lookback: int,
-            input_data: HybridAnalysisInput
+        self,
+        pattern_tf: int,
+        lookback: int,
+        input_data: HybridAnalysisInput
     ) -> List[Any]:
         """
         Get pattern candles for the phase.
@@ -504,7 +504,7 @@ class HybridAdaptiveAnalyzer:
         # 2. GET CANDLES (native timeframes, no aggregation)
         # ---------------------------------------------------------------------
         flow_candles = self.get_flow_candles(ofa_config, input_data)
-        pattern_candles = self.get_pattern_candles(pattern_tf, ofa_config.confidence_lookback, input_data)
+        pattern_candles = self.get_pattern_candles(pattern_tf, 6, input_data)
 
         notes.append(f"[HYBRID] Flow candles: {len(flow_candles)} × {ofa_config.timeframe}min")
         notes.append(f"[HYBRID] Pattern candles: {len(pattern_candles)} × {pattern_tf}min")
@@ -683,7 +683,7 @@ class HybridAdaptiveAnalyzer:
         elif phase == SessionPhase.MATURE:
             # Late session - more conservative
             adjusted.min_confidence = max(adjusted.min_confidence, 55.0)
-            adjusted.min_net_score = max(adjusted.min_net_score, 12.0)
+            adjusted.min_net_score = max(adjusted.min_net_score, 12)
 
         return adjusted
 

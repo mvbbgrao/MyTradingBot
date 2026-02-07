@@ -56,8 +56,8 @@ def analyze_profile_width(
         # ATR-based thresholds (primary method)
         very_compressed_atr: float = 0.25,
         compressed_atr: float = 0.4,
-        wide_atr: float = 0.85,
-        very_wide_atr: float = 1.2,
+        wide_atr: float = 0.75,
+        very_wide_atr: float = 1,
 ) -> Optional[ProfileWidthResult]:
     """
     Analyze profile width from DailyStats.
