@@ -68,6 +68,7 @@ class TradingConsoleApplication:
         self.status_task = None
         self.ema_screener_task = None
         self.input_generator_task = None
+        self._preload_date: str = ""  # Track which day we preloaded
         # Initialize services
         self._initialize_services()
 
@@ -415,21 +416,89 @@ class TradingConsoleApplication:
         else:
             self.logger.warning(f"Next scan time is in the past: {next_scan_time}, recalculating...")
             await asyncio.sleep(1)  # Brief pause before recalculating
+    def _get_next_preload_time(self) -> datetime:
+        """
+        Get next preload time: always 6:40 AM PST on the next trading day.
+        This ensures caches are warm before the first scan at 6:45.
+        """
+        pst = pytz.timezone('US/Pacific')
+        now = datetime.now(pst)
+        preload_time = now.replace(hour=6, minute=40, second=0, microsecond=0)
+
+        # If we're already past 6:40 today, target tomorrow
+        if now >= preload_time:
+            preload_time += timedelta(days=1)
+
+        # Skip weekends
+        while preload_time.weekday() > 4:
+            preload_time += timedelta(days=1)
+
+        return preload_time
+
     async def _scanner_loop(self):
-        """Background scanner loop with market hours awareness."""
+        """Background scanner loop with market hours awareness and preloading."""
         self.logger.info("Scanner loop started")
+
+        preloaded_today = False
 
         while not self.shutdown_event.is_set():
             try:
-                # Force a scan NOW
-                # await self.scanner_service.scan_all_tickers()
-                # Wait for the next exact scan time
+                pst = pytz.timezone('US/Pacific')
+                now = datetime.now(pst)
+                today_str = now.strftime('%Y-%m-%d')
+
+                # Reset preload flag on new day
+                if preloaded_today and self._preload_date != today_str:
+                    preloaded_today = False
+
+                # --- Preload phase: target 6:40 AM PST daily ---
+                if not preloaded_today:
+                    preload_target = now.replace(hour=6, minute=40, second=0, microsecond=0)
+                    is_before_preload_time = now < preload_target
+                    is_trading_day = now.weekday() <= 4
+
+                    if is_trading_day and is_before_preload_time:
+                        # Wait until exactly 6:40 AM
+                        sleep_to_preload = (preload_target - now).total_seconds()
+                        self.logger.info(
+                            f"⏳ Preload scheduled for 06:40:00 (in {sleep_to_preload:.0f}s)"
+                        )
+                        while sleep_to_preload > 60 and not self.shutdown_event.is_set():
+                            await asyncio.sleep(min(60, sleep_to_preload))
+                            sleep_to_preload -= 60
+                        if sleep_to_preload > 0 and not self.shutdown_event.is_set():
+                            await asyncio.sleep(sleep_to_preload)
+
+                    elif is_trading_day and not is_before_preload_time:
+                        # Past 6:40 but haven't preloaded yet (mid-day restart) — do it now
+                        self.logger.info("📌 Past 6:40 AM, preloading immediately (late start)")
+
+                    else:
+                        # Weekend — wait for next trading day's 6:40
+                        next_preload = self._get_next_preload_time()
+                        sleep_seconds = (next_preload - now).total_seconds()
+                        self.logger.info(
+                            f"⏳ Weekend - preload scheduled for {next_preload.strftime('%A %H:%M')} "
+                            f"(in {sleep_seconds / 3600:.1f} hours)"
+                        )
+                        while sleep_seconds > 60 and not self.shutdown_event.is_set():
+                            await asyncio.sleep(min(60, sleep_seconds))
+                            sleep_seconds -= 60
+                        if sleep_seconds > 0 and not self.shutdown_event.is_set():
+                            await asyncio.sleep(sleep_seconds)
+
+                    if not self.shutdown_event.is_set():
+                        self.logger.info("🔄 Starting data preload...")
+                        await self.scanner_service.preload_data()
+                        preloaded_today = True
+                        self._preload_date = today_str
+                        self.logger.info("✅ Data preload complete, ready for scan")
+
+                # --- Scan phase: wait for exact scan time ---
                 await self.wait_for_next_scan()
 
-                # Check if we should run (should always be true after waiting, but double-check)
                 if self._should_run_scan():
                     await self.scanner_service.scan_all_tickers()
-                    # await self.do_inside_bar_scan()
                 else:
                     self.logger.info("Outside trading hours after wait - this shouldn't happen")
 
@@ -438,7 +507,6 @@ class TradingConsoleApplication:
                 break
             except Exception as e:
                 self.logger.error(f"Error in scanner loop: {e}")
-                # On error, wait a bit before trying to calculate next scan time
                 await asyncio.sleep(60)
 
 

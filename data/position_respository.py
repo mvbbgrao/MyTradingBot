@@ -55,7 +55,7 @@ class TradePositionRepository:
         Raises:
             DatabaseConnectionError: If database setup fails
         """
-        self.connection_string = DB_CONNECTION_STR or "postgresql://postgres:admin@localhost:5432/market"
+        self.connection_string = DB_CONNECTION_STR or "postgresql://postgres:admin@localhost:5432/market_data"
         self.logger = logger or self._setup_default_logger()
         self._pool = None
 

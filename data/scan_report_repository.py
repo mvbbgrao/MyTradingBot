@@ -37,7 +37,7 @@ class ScanReportRepository:
     """Repository for managing scan reports in PostgreSQL database"""
 
     def __init__(self, database_url: str = None, logger: logging.Logger = None):
-        self.database_url = database_url or "postgresql://postgres:admin@localhost:5432/market"
+        self.database_url = database_url or "postgresql://postgres:admin@localhost:5432/market_data"
         self.logger = logger or logging.getLogger(__name__)
         self._pool = None
         self._initialized = False

@@ -588,7 +588,60 @@ class Candle:
                 ((self.low - tolerance <= support_level) & (self.low + self.range_size* 0.25>= support_level) & (self.close > support_level + 2* tolerance))
         ) and self.is_bull_bar
         return on_support
+        # =========================================================================
+        # SERIALIZATION
+        # =========================================================================
 
+    def to_dict(self, include_none: bool = False, compact: bool = False) -> Dict[str, Any]:
+        """
+        Convert Candle to a plain dictionary.
+
+        Args:
+            include_none: If True, include fields with None values. Default False.
+            compact: If True, exclude heavy nested dicts (volume_profile,
+                     order_flow_imbalance, market_structure_context, etc.)
+
+        Returns:
+            Dict with all (or non-None) candle fields serialised to JSON-safe types.
+        """
+        from dataclasses import fields as dc_fields
+
+        HEAVY_FIELDS = {
+            'volume_profile', 'order_flow_imbalance',
+            'market_structure_context', 'delta_confidence_components',
+            'candlestick_context',
+        }
+
+        result: Dict[str, Any] = {}
+        for f in dc_fields(self):
+            val = getattr(self, f.name)
+
+            # Skip None values unless explicitly requested
+            if val is None and not include_none:
+                continue
+
+            # Skip heavy nested objects in compact mode
+            if compact and f.name in HEAVY_FIELDS:
+                continue
+
+            # Serialise non-JSON-native types
+            if isinstance(val, datetime):
+                val = val.isoformat()
+            elif isinstance(val, Enum):
+                val = val.value
+            elif hasattr(val, '__dataclass_fields__'):  # nested dataclasses (FlowState, ZigZagSignal, etc.)
+                val = {
+                    k: (v.isoformat() if isinstance(v, datetime)
+                         else v.value if isinstance(v, Enum)
+                         else v)
+                    for k, v in val.__dict__.items()
+                }
+            elif isinstance(val, dict):
+                val = val  # already a dict
+
+            result[f.name] = val
+
+        return result
 
 
 # Run the examples
