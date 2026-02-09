@@ -16,7 +16,7 @@ from services.intraday_screener_service import IntraDayScreenerService
 from services.order_execution_service import OrderExecutionService
 from services.daily_stats_service import DailyStatsService, DailyStats
 from config.settings import (
-    DATABASE_PATH, LAST_TRADING_DAY, TRADE_CONFIG_FILE,  TICKERS_FILE
+    DATABASE_PATH, LAST_TRADING_DAY, TRADE_CONFIG_FILE,  TICKERS_FILE, INPUT_TO_SCREENER_FILE,
 )
 from trading.candle_enricher import CandleEnricher
 from trading.hybrid_adaptive_analyzer import (
@@ -93,6 +93,22 @@ class ScannerService:
             return tickers
         except FileNotFoundError:
             self.logger.error(f"Ticker file not found: {self.ticker_file_path}")
+            return []
+        except Exception as e:
+            self.logger.error(f"Error loading tickers: {e}")
+            return []
+
+    def load_all_tickers(self) -> List[str]:
+        """Load tickers from text file, one ticker per line"""
+        screener_file = Path(INPUT_TO_SCREENER_FILE)
+        self.logger.debug(f"Loading tickers from {screener_file}")
+        try:
+            with open(screener_file, 'r') as file:
+                tickers = [line.strip().upper() for line in file if line.strip()]
+            self.logger.info(f"Loaded {len(tickers)} tickers from {screener_file}")
+            return tickers
+        except FileNotFoundError:
+            self.logger.error(f"Ticker file not found: {screener_file}")
             return []
         except Exception as e:
             self.logger.error(f"Error loading tickers: {e}")
@@ -214,10 +230,13 @@ class ScannerService:
 
         tickers = [t for t in tickers if t not in do_not_trade_tickers]
 
-        # ========== ADD PRELOAD HERE ==========
+        # ========== PRELOAD (skipped if already warm) ==========
         all_symbols = list(set(tickers + etf_tickers))
-        await self._preload_all_data(all_symbols)
-        # ======================================
+        if not self._data_preloaded or self._preload_date != date.today().isoformat():
+            await self._preload_all_data(all_symbols)
+        else:
+            self.logger.debug("Data already preloaded today, skipping preload in scan")
+        # ========================================================
 
         # Build ETF OFS results (fresh each scan, 1-min candles are cached in candlestick service)
         etf_ofs_results = await self._build_etf_ofs_results()
@@ -275,6 +294,9 @@ class ScannerService:
                     self.daily_stats_service.load_last_n_days(symbol, LAST_TRADING_DAY, 5)
                     self.candlestick_service.get_database_bars(symbol, "15min", 100)
                     self.candlestick_service.get_database_bars(symbol, "5min", 100)
+                    # Preload historical DataFrames for collector-identical indicator computation
+                    self.candlestick_service.get_historical_df(symbol, "15min", 100)
+                    self.candlestick_service.get_historical_df(symbol, "5min", 100)
                     self.candlestick_service.get_rvol_baselines(symbol, "15min")
                     self.candlestick_service.get_rvol_baselines(symbol, "5min")
                     return True
@@ -355,8 +377,26 @@ class ScannerService:
         etf_ofs_results = {etf: result for etf, result in results if result is not None}
         self.logger.info(f"Built OFS results for {len(etf_ofs_results)} ETFs")
         return etf_ofs_results
+    async def preload_data(self):
+        """
+        Public method to preload all DB data (daily stats, candle bars, rvol baselines).
+        Call this ~5 minutes before the first scan so caches are warm.
+        """
+        if not self._repo_initialized:
+            await self.initialize()
+
+        tickers = self.load_all_tickers()
+        if not tickers:
+            self.logger.warning("No tickers to preload")
+            return
+
+        do_not_trade_tickers = self.load_do_not_trade_tickers()
+        tickers = [t for t in tickers if t not in do_not_trade_tickers]
+        all_symbols = list(set(tickers + etf_tickers))
+        await self._preload_all_data(all_symbols)
+
     async def start_continuous_scan(self, interval_seconds: int = 60):
-        """Start continuous scanning at specified intervals"""
+        """Start continuous scanning at specified intervals."""
         self.is_running = True
         self.logger.info(f"Starting continuous scan with {interval_seconds}s interval")
 
