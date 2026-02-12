@@ -1116,6 +1116,11 @@ class CandleStickBarService:
         zInd = ZigZagIndicator()
         zInd.calculate(symbol, candles)
 
+        atr_indicator = ATRIndicator(period=atr_period)
+        for i, c in enumerate(candles):
+            prev_c = candles[i - 1] if i > 0 else None
+            c.atr = atr_indicator.add_candle(c, prev_c)
+
         return candles
 
     async def get_combined_bars_with_context(
@@ -1337,20 +1342,32 @@ class ATRIndicator:
             abs(current_candle.low - previous_candle.close)
         )
 
+    # def add_candle(self, current_candle: Candle, previous_candle: Optional[Candle] = None) -> float:
+    #     """Add candle and calculate ATR"""
+    #     tr = self.calculate_tr(current_candle, previous_candle)
+    #     self.tr_values.append(tr)
+    #
+    #     if len(self.tr_values) == 1:
+    #         atr = tr
+    #     elif len(self.tr_values) < self.period:
+    #         atr = sum(self.tr_values) / len(self.tr_values)
+    #     else:
+    #         if len(self.atr_values) == 0:
+    #             atr = sum(self.tr_values[:self.period]) / self.period
+    #         else:
+    #             atr = ((self.atr_values[-1] * (self.period - 1)) + tr) / self.period
+    #
+    #     self.atr_values.append(atr)
+    #     return atr
     def add_candle(self, current_candle: Candle, previous_candle: Optional[Candle] = None) -> float:
-        """Add candle and calculate ATR"""
         tr = self.calculate_tr(current_candle, previous_candle)
         self.tr_values.append(tr)
+        alpha = 1 / self.period
 
-        if len(self.tr_values) == 1:
-            atr = tr
-        elif len(self.tr_values) < self.period:
-            atr = sum(self.tr_values) / len(self.tr_values)
+        if len(self.atr_values) == 0:
+            atr = tr  # First bar: ATR = TR (same as ewm adjust=False)
         else:
-            if len(self.atr_values) == 0:
-                atr = sum(self.tr_values[:self.period]) / self.period
-            else:
-                atr = ((self.atr_values[-1] * (self.period - 1)) + tr) / self.period
+            atr = alpha * tr + (1 - alpha) * self.atr_values[-1]
 
         self.atr_values.append(atr)
         return atr

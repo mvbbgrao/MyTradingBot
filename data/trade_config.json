@@ -3,7 +3,7 @@
   "entry_quality": 2,
   "signal_strength": 1,
   "mode": "aggressive",
-  "stop_trade": true,
+  "stop_trade": false,
   "risk_reward_ratio": 1.95,
   "max_position_size": 1000,
   "min_position_size": 180,

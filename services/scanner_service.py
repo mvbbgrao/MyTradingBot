@@ -27,8 +27,6 @@ from trading.market_cycle_regime import MarketCycleRegime, IntradayRegimeEngine
 from trading.trading_session_manager import (
     TradingSessionManager, SymbolAgent, TradeConfig
 )
-from dataclasses import dataclass
-
 
 
 etf_tickers = ["SPY", "XLK", "XLF", "XLE", "XLY", "XLI", "XLP", "XLV", "XLU", "XLB", "XLC", "XLRE"]
@@ -294,9 +292,6 @@ class ScannerService:
                     self.daily_stats_service.load_last_n_days(symbol, LAST_TRADING_DAY, 5)
                     self.candlestick_service.get_database_bars(symbol, "15min", 100)
                     self.candlestick_service.get_database_bars(symbol, "5min", 100)
-                    # Preload historical DataFrames for collector-identical indicator computation
-                    self.candlestick_service.get_historical_df(symbol, "15min", 100)
-                    self.candlestick_service.get_historical_df(symbol, "5min", 100)
                     self.candlestick_service.get_rvol_baselines(symbol, "15min")
                     self.candlestick_service.get_rvol_baselines(symbol, "5min")
                     return True

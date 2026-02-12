@@ -294,6 +294,9 @@ class DailyStatsService:
         # Cache for computed metrics: {(symbol, date, lookback) -> (adv, atr%)}
         self._metrics_cache: Dict[Tuple[str, str, int], Tuple[float, float]] = {}
 
+        # Cache for last N days: {(symbol, date, lookback) -> [DailyStats]}
+        self._last_n_cache: Dict[Tuple[str, str, int], List[DailyStats]] = {}
+
     def _get_connection(self) -> PgConnection:
         """Create a new PostgreSQL connection."""
         return psycopg2.connect(self.db_path)
@@ -397,13 +400,15 @@ class DailyStatsService:
     # Main API Methods
     # -----------------------------------------------------------------------
 
-    def get_daily_stats(self, symbol: str, date: Optional[str] = None) -> Optional[DailyStats]:
+    def get_daily_stats(self, symbol: str, date: Optional[str] = None,
+                        conn: PgConnection = None) -> Optional[DailyStats]:
         """
         Get daily stats for a symbol.
 
         Args:
             symbol: Ticker symbol (e.g., 'AAPL')
             date: 'YYYY-MM-DD' or None for most recent
+            conn: Optional shared DB connection (e.g. during preload)
 
         Returns:
             DailyStats or None if not found
@@ -419,7 +424,7 @@ class DailyStatsService:
             return self._get_stats_for_date(symbol, date)
         else:
             # Most recent: use symbol cache
-            return self._get_latest_stats(symbol)
+            return self._get_latest_stats(symbol, conn=conn)
 
     def get_previous_day_stats(self, symbol: str) -> Optional[DailyStats]:
         """
@@ -499,7 +504,7 @@ class DailyStatsService:
         if key in self._metrics_cache:
             return self._metrics_cache[key]
 
-        stats_list = self._load_last_n_days(symbol, as_of_date, lookback_days)
+        stats_list = self.load_last_n_days(symbol, as_of_date, lookback_days)
 
         if not stats_list:
             return None
@@ -525,6 +530,7 @@ class DailyStatsService:
         self._symbol_cache.clear()
         self._prev_day_cache.clear()
         self._metrics_cache.clear()
+        self._last_n_cache.clear()
 
     # -----------------------------------------------------------------------
     # Internal Cache Methods
@@ -541,16 +547,18 @@ class DailyStatsService:
 
         return self._date_cache.get(date, {}).get(symbol)
 
-    def _get_latest_stats(self, symbol: str) -> Optional[DailyStats]:
+    def _get_latest_stats(self, symbol: str, conn: PgConnection = None) -> Optional[DailyStats]:
         """Get most recent stats for symbol, using symbol cache."""
         # Check cache
         if symbol in self._symbol_cache:
             return self._symbol_cache[symbol]
 
         # Query DB for most recent
+        _conn = conn or self._get_connection()
+        _own_conn = conn is None
+
         try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
+            cursor = _conn.cursor()
 
             query = f"""
                 SELECT {self._get_select_columns()}
@@ -562,7 +570,8 @@ class DailyStatsService:
             cursor.execute(query, (symbol,))
             row = cursor.fetchone()
             cursor.close()
-            conn.close()
+            if _own_conn:
+                _conn.close()
 
             if not row:
                 return None
@@ -573,6 +582,11 @@ class DailyStatsService:
 
         except Exception as e:
             print(f"Error fetching latest stats for {symbol}: {e}")
+            if _own_conn and _conn:
+                try:
+                    _conn.close()
+                except Exception:
+                    pass
             return None
 
     def _load_all_symbols_for_date(self, date: str) -> None:
@@ -603,11 +617,20 @@ class DailyStatsService:
             print(f"Error loading stats for date {date}: {e}")
             self._date_cache[date] = {}
 
-    def load_last_n_days(self, symbol: str, as_of_date: str, lookback_days: int) -> List[DailyStats]:
-        """Load last N days for a symbol (not cached, used for metrics)."""
+    def load_last_n_days(self, symbol: str, as_of_date: str, lookback_days: int,
+                         conn: PgConnection = None) -> List[DailyStats]:
+        """Load last N days for a symbol, with caching."""
+        symbol = symbol.upper()
+        key = (symbol, as_of_date, lookback_days)
+
+        if key in self._last_n_cache:
+            return self._last_n_cache[key]
+
+        _conn = conn or self._get_connection()
+        _own_conn = conn is None
+
         try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
+            cursor = _conn.cursor()
 
             query = f"""
                 SELECT {self._get_select_columns()}
@@ -619,11 +642,18 @@ class DailyStatsService:
             cursor.execute(query, (symbol, as_of_date, lookback_days))
             rows = cursor.fetchall()
             cursor.close()
-            conn.close()
+            if _own_conn:
+                _conn.close()
 
-            return [self._row_to_daily_stats(row) for row in rows]
+            result = [self._row_to_daily_stats(row) for row in rows]
+            self._last_n_cache[key] = result
+            return result
 
         except Exception as e:
             print(f"Error loading last {lookback_days} days for {symbol}: {e}")
+            if _own_conn and _conn:
+                try:
+                    _conn.close()
+                except Exception:
+                    pass
             return []
-

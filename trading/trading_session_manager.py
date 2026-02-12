@@ -640,7 +640,11 @@ class SymbolAgent:
         stock_allows = (stk_ofa_decision.direction == "long" or (stk_ofa_decision.direction == "short" and stk_ofa_decision.action == TradeAction.FADE_SHORT )) and stk_ofa_decision.allow_trade
         report_bag["b_ofs"]["stock"]["allow_long_trade"] = stock_allows
 
-        if self.daily_trend["down_score"] >= 4 and (current_5min_candle.close < self.ib_candle.high or self.cd_tracker.get_state().rvol_cum <= 0.84 ):
+        dl_block_trade = (current_5min_candle.close < self.ib_candle.high or self.cd_tracker.get_state().rvol_cum <= 0.84 )
+        if dl_block_trade and self.ib_analysis.bias in (IBBias.STRONG_BULLISH, IBBias.BULLISH) and current_5min_candle.close > self.ib_candle.close:
+            dl_block_trade = False
+
+        if self.daily_trend["down_score"] >= 4 and dl_block_trade:
             report_bag["outcome"]["action"] = "skipped"
             report_bag["outcome"]["skip_reason"] = "Daily trend strong down and price below IB high"
             report_bag["msc"]["setup"] = "skipped"
@@ -656,9 +660,17 @@ class SymbolAgent:
             report_bag["c_trade_gate"]["execute"] = False
             return report_bag
 
-        if candles_15min[-1].close < ema39 and  self.daily_trend["down_score"] > 6:
+        if self.daily_trend["down_score"] >= 6:
             report_bag["outcome"]["action"] = "skipped"
-            report_bag["outcome"]["skip_reason"] = "15min close below EMA39 in strong daily downtrend"
+            report_bag["outcome"]["skip_reason"] = "strong daily downtrend"
+            report_bag["msc"]["setup"] = "skipped"
+            report_bag["msc"]["adjusted_signal"] = "none"
+            report_bag["c_trade_gate"]["execute"] = False
+            return report_bag
+
+        if len(today_15min_candles) > 6 and stk_ofa_decision.effective_mmr == "DEFENSIVE_CHOP_RISK":
+            report_bag["outcome"]["action"] = "skipped"
+            report_bag["outcome"]["skip_reason"] = "Stock OFS defensive chop risk on extended session"
             report_bag["msc"]["setup"] = "skipped"
             report_bag["msc"]["adjusted_signal"] = "none"
             report_bag["c_trade_gate"]["execute"] = False
